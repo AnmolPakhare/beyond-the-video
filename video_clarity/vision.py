@@ -138,8 +138,37 @@ def extract_frames(video: Path, output: Path, identifier: str, interval: float =
         capture.release()
 
 
+def load_existing_frames(identifier: str, output: Path) -> tuple[dict, Path] | None:
+    output = output.resolve()
+    manifest_path = output / f"{identifier}.frames.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if (not isinstance(manifest, dict) or manifest.get("video_id") != identifier
+            or not isinstance(manifest.get("frames"), list) or not manifest["frames"]
+            or not isinstance(manifest.get("sampling_notice"), str)
+            or not isinstance(manifest.get("skipped_timestamps"), list)):
+        return None
+    for frame in manifest["frames"]:
+        if not isinstance(frame, dict) or not isinstance(frame.get("file"), str):
+            return None
+        path = (output / frame["file"]).resolve()
+        if not path.is_relative_to(output) or not path.is_file() or path.stat().st_size == 0:
+            return None
+        seconds = frame.get("timestamp")
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+            return None
+    return manifest, manifest_path
+
+
 def prepare_frames(identifier: str, output: Path, video_file: Path | None,
                    interval: float, max_frames: int, max_mb: int) -> tuple[dict, Path]:
+    existing = load_existing_frames(identifier, output)
+    if existing is not None:
+        return existing
     if video_file:
         return extract_frames(video_file, output, identifier, interval, max_frames)
     with tempfile.TemporaryDirectory(prefix="video-clarity-download-") as folder:
@@ -192,13 +221,18 @@ def analyze_video(transcript: Transcript, manifest: dict, output: Path, llm,
     visual_notes = reduce_visual_notes([b["observations_markdown"] for b in report["batches"]], llm)
     spoken_notes = llm_summary(transcript, llm, output_language, chunk_size) if transcript.segments else "No captions available. Do not invent spoken claims."
     synthesis = llm.generate(VISUAL_GROUNDING + (
-        f"Write beginner-friendly Markdown learning notes in {output_language}. Combine the supplied "
-        "spoken notes and visual observations. Include an overview, main ideas, 'Diagrams explained', "
-        "'On-screen code', 'What the visuals add', 'Added examples', and takeaways. "
-        "Attribute claims to captions or visible frames. Keep generated teaching examples separate "
-        "and explicitly labeled. If spoken notes contain added examples, preserve that label. "
-        "Preserve readable code faithfully; mark missing or unreadable lines instead of completing them. "
-        "Explain that sampled frames can miss brief visuals and cannot establish every action. "
+        f"Write comprehensive, beginner-friendly Markdown learning notes in {output_language}. "
+        "Teach the topic as thoroughly as the supplied captions and sampled frames support, not as a short summary. "
+        "Preserve all major topics, important details, reasoning, processes, examples, comparisons, caveats, "
+        "visible code, diagram relationships, and conclusions. Explain how spoken and visual evidence connect, "
+        "and distinguish source evidence from interpretation. Do not invent details or pad with repetition. "
+        "Include an overview and learning objectives, a detailed logically ordered walkthrough, important concepts "
+        "and their relationships, diagrams explained with frame citations, faithful readable on-screen code, "
+        "what the visuals add, practical implications when supported, 2-3 additional examples explicitly labeled "
+        "as generated illustrations, and a concise recap. Explain unreadable code instead of completing it. "
+        "Where a process or relationship is clearer as a text diagram, include a concise fenced ```mermaid diagram "
+        "only when supported by the evidence; explain it in prose. Keep added teaching examples distinct from "
+        "video content. Explain that sampled frames may miss brief visuals and cannot establish every action. "
         f"Cite supplied timestamps as [m:ss](https://youtu.be/{transcript.video_id}?t=SECONDS). "
         "Do not invent citations or use other external links."
     ), json.dumps({"caption_notes": spoken_notes, "visual_observations": visual_notes}, ensure_ascii=False))

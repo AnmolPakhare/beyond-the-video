@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from video_clarity.cli import main
 from video_clarity.core import ClarityError, OpenAILLM, Segment, Transcript, save_summary
-from video_clarity.vision import analyze_video, extract_frames, reduce_visual_notes, sample_times
+from video_clarity.vision import analyze_video, extract_frames, prepare_frames, reduce_visual_notes, sample_times
 
 try:
     import cv2
@@ -34,6 +34,45 @@ class FakeVisionLLM:
 
 
 class VisionTests(unittest.TestCase):
+    def test_prepare_frames_reuses_existing_manifest_and_images(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            frame_dir = output / "abcdefghijk.frames-existing"
+            frame_dir.mkdir()
+            (frame_dir / "frame-0000.jpg").write_bytes(b"jpeg")
+            manifest = {
+                "video_id": "abcdefghijk",
+                "frames": [{"timestamp": 1.0, "file": "abcdefghijk.frames-existing/frame-0000.jpg"}],
+                "sampling_notice": "Sampled.",
+                "skipped_timestamps": [],
+            }
+            manifest_path = output / "abcdefghijk.frames.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with patch("video_clarity.vision.download_video") as download, \
+                    patch("video_clarity.vision.extract_frames") as extract:
+                cached, cached_path = prepare_frames("abcdefghijk", output, None, 15, 40, 500)
+            self.assertEqual(cached, manifest)
+            self.assertEqual(cached_path, manifest_path)
+            download.assert_not_called()
+            extract.assert_not_called()
+
+    def test_prepare_frames_reextracts_when_cached_image_is_missing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            manifest = {
+                "video_id": "abcdefghijk",
+                "frames": [{"timestamp": 1.0, "file": "missing.jpg"}],
+                "sampling_notice": "Sampled.",
+                "skipped_timestamps": [],
+            }
+            (output / "abcdefghijk.frames.json").write_text(json.dumps(manifest), encoding="utf-8")
+            replacement = ({"frames": [], "sampling_notice": "", "skipped_timestamps": []},
+                           output / "new.frames.json")
+            with patch("video_clarity.vision.extract_frames", return_value=replacement) as extract:
+                result = prepare_frames("abcdefghijk", output, Path("video.mp4"), 15, 40, 500)
+            self.assertEqual(result, replacement)
+            extract.assert_called_once_with(Path("video.mp4"), output, "abcdefghijk", 15, 40)
+
     def test_frame_budget_covers_whole_long_video(self):
         times = sample_times(7200, 15, 10)
         self.assertEqual(len(times), 10)

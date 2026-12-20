@@ -1,13 +1,14 @@
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from video_clarity.cli import main
-from video_clarity.core import (ClarityError, OpenAILLM, Segment, Transcript,
+from video_clarity.core import (ClarityError, GeminiLLM, NvidiaLLM, OllamaLLM, OpenAILLM, Segment, Transcript,
     basic_summary, chunk_transcript, clean_segments, llm_summary,
     load_transcript, save_summary, save_transcript, timestamp, video_id)
 
@@ -63,7 +64,25 @@ class VideoTests(unittest.TestCase):
                 load_transcript(path, "abcdefghijk")
             markdown = save_summary(transcript, "Summary", "basic", output)
             self.assertIn("Summary", markdown.read_text(encoding="utf-8"))
+            self.assertIn("<main><p>Summary</p></main>",
+                          (output / f"{ID}.summary.html").read_text(encoding="utf-8"))
             self.assertEqual(json.loads((output / f"{ID}.summary.json").read_text())["segment_count"], 2)
+
+    def test_html_export_renders_mermaid_and_escapes_untrusted_markdown(self):
+        summary = (
+            "## How it works\n\n"
+            "```mermaid\nflowchart LR\n  A[Client] --> B[Queue]\n```\n\n"
+            "[unsafe](javascript:alert(1)) <script>alert('x')</script>\n"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            save_summary(Transcript(ID, "en", "test", []), summary, "llm", Path(folder), "test-model")
+            page = (Path(folder) / f"{ID}.summary.html").read_text(encoding="utf-8")
+        self.assertIn('<pre class="mermaid">flowchart LR', page)
+        self.assertIn("cdn.jsdelivr.net/npm/mermaid", page)
+        self.assertIn("<h2>How it works</h2>", page)
+        self.assertIn("unsafe", page)
+        self.assertNotIn('href="javascript:', page)
+        self.assertNotIn("<script>alert('x')</script>", page)
 
     def test_llm_processes_every_chunk_and_labels_added_examples(self):
         class FakeLLM:
@@ -91,6 +110,116 @@ class VideoTests(unittest.TestCase):
         self.assertFalse(payload["store"])
         self.assertEqual(payload["model"], "test-model")
         self.assertEqual(payload["input"], "transcript")
+
+    @patch("video_clarity.core.urlopen")
+    def test_nvidia_api_contract_and_text_extraction(self, urlopen):
+        response = {"choices": [{"message": {"content": "Clear NVIDIA notes"}}]}
+        urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
+        model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        self.assertEqual(NvidiaLLM("test-key", model).generate("instructions", "transcript"), "Clear NVIDIA notes")
+        request = urlopen.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(request.full_url, "https://integrate.api.nvidia.com/v1/chat/completions")
+        self.assertEqual(payload["model"], model)
+        self.assertEqual(payload["messages"][0], {"role": "system", "content": "instructions"})
+        self.assertEqual(payload["messages"][1], {"role": "user", "content": "transcript"})
+
+    @patch("video_clarity.core.time.sleep")
+    @patch("video_clarity.core.urlopen")
+    def test_nvidia_safety_screening_outage_fails_fast_with_server_message(self, urlopen, sleep):
+        urlopen.side_effect = HTTPError(
+            "https://integrate.api.nvidia.com/v1/chat/completions", 503, "Service Unavailable", {},
+            io.BytesIO(b'{"error":{"message":"content safety screening is temporarily unavailable"}}'))
+        with self.assertRaises(ClarityError) as caught:
+            NvidiaLLM("test-key", "nvidia/test").generate("instructions", "transcript")
+        self.assertIn("HTTP 503", str(caught.exception))
+        self.assertIn("content safety screening is temporarily unavailable", str(caught.exception))
+        self.assertIn("--mode llm", str(caught.exception))
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
+    @patch("video_clarity.core.time.sleep")
+    @patch("video_clarity.core.urlopen")
+    def test_nvidia_other_503_retries_then_includes_server_message(self, urlopen, sleep):
+        urlopen.side_effect = [HTTPError(
+            "https://integrate.api.nvidia.com/v1/chat/completions", 503, "Service Unavailable", {},
+            io.BytesIO(b'{"error":{"message":"model is overloaded"}}')) for _ in range(3)]
+        with self.assertRaises(ClarityError) as caught:
+            NvidiaLLM("test-key", "nvidia/test").generate("instructions", "transcript")
+        self.assertIn("model is overloaded", str(caught.exception))
+        self.assertEqual(urlopen.call_count, 3)
+
+    @patch("video_clarity.core.urlopen")
+    def test_gemini_api_contract_and_text_extraction(self, urlopen):
+        response = {"candidates": [{"content": {"parts": [{"text": "Clear Gemini notes"}]}}]}
+        urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
+        self.assertEqual(GeminiLLM("test-key", "gemini-test").generate("instructions", "transcript"),
+                         "Clear Gemini notes")
+        request = urlopen.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(request.get_header("X-goog-api-key"), "test-key")
+        self.assertEqual(payload["systemInstruction"]["parts"][0]["text"], "instructions")
+        self.assertEqual(payload["contents"][0]["parts"][0]["text"], "transcript")
+
+    @patch("video_clarity.core.urlopen")
+    def test_ollama_api_contract_and_text_extraction(self, urlopen):
+        response = [
+            {"done": False, "message": {"content": "Clear "}},
+            {"done": False, "message": {"content": "Ollama notes"}},
+            {"done": True, "message": {"content": ""}},
+        ]
+        urlopen.return_value.__enter__.return_value = io.StringIO(
+            "".join(json.dumps(part) + "\n" for part in response))
+        self.assertEqual(OllamaLLM("llama-test").generate("instructions", "transcript"),
+                         "Clear Ollama notes")
+        request = urlopen.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(request.full_url, "http://localhost:11434/api/chat")
+        self.assertEqual(payload["model"], "llama-test")
+        self.assertTrue(payload["stream"])
+        self.assertEqual(payload["options"]["num_ctx"], 12288)
+        self.assertEqual(payload["messages"][0], {"role": "system", "content": "instructions"})
+        self.assertEqual(payload["messages"][1], {"role": "user", "content": "transcript"})
+
+    @patch("video_clarity.core.urlopen")
+    def test_ollama_vision_request_includes_images(self, urlopen):
+        response = {"done": True, "message": {"content": "Diagram notes"}}
+        urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response) + "\n")
+        with tempfile.TemporaryDirectory() as folder:
+            frame = Path(folder) / "frame.jpg"
+            frame.write_bytes(b"jpeg-data")
+            llm = OllamaLLM("vision-test", host="http://localhost:11434/")
+            self.assertEqual(llm.generate_images("inspect", "Describe the frames", [(65.2, frame)]),
+                             "Diagram notes")
+        request = urlopen.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(request.full_url, "http://localhost:11434/api/chat")
+        self.assertIn("1:05", payload["messages"][1]["content"])
+        self.assertEqual(payload["messages"][1]["images"], ["anBlZy1kYXRh"])
+
+    @patch("video_clarity.core.urlopen")
+    def test_ollama_http_error_includes_server_message(self, urlopen):
+        urlopen.side_effect = HTTPError(
+            "http://localhost:11434/api/chat", 400, "Bad Request", {},
+            io.BytesIO(b'{"error":"model context window is too small"}'))
+        with self.assertRaises(ClarityError) as caught:
+            OllamaLLM("llama-test").generate("instructions", "transcript")
+        self.assertIn("HTTP 400", str(caught.exception))
+        self.assertIn("model context window is too small", str(caught.exception))
+
+    @patch("video_clarity.core.urlopen", side_effect=URLError("Connection refused"))
+    def test_ollama_connection_error_includes_reason(self, _urlopen):
+        with self.assertRaises(ClarityError) as caught:
+            OllamaLLM("llama-test").generate("instructions", "transcript")
+        self.assertIn("Connection refused", str(caught.exception))
+        self.assertIn("restart it", str(caught.exception))
+
+    @patch("video_clarity.core.urlopen", side_effect=URLError(TimeoutError("timed out")))
+    def test_ollama_timeout_suggests_reducing_workload(self, _urlopen):
+        with self.assertRaises(ClarityError) as caught:
+            OllamaLLM("llama-test").generate("instructions", "transcript")
+        self.assertIn("did not return data within 10 minutes", str(caught.exception))
+        self.assertIn("--chunk-size 6000", str(caught.exception))
 
     @patch("video_clarity.core.urlopen")
     def test_incomplete_response_rejected(self, urlopen):
@@ -123,7 +252,49 @@ class VideoTests(unittest.TestCase):
             with patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
                 code = main([ID, "--transcript", str(path), "--output", str(root / "out")])
             self.assertEqual(code, 0)
-            self.assertEqual(len(list((root / "out").iterdir())), 3)
+            self.assertEqual(len(list((root / "out").iterdir())), 4)
+            self.assertTrue((root / "out" / f"{ID}.summary.html").exists())
+
+    def test_ollama_cli_does_not_require_api_key(self):
+        class FakeLLM:
+            model = "llama-test"
+
+            def generate(self, instructions, material):
+                return "Local model notes"
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "input.json"
+            path.write_text(json.dumps([{"text": "A queue processes work in order.", "start": 1}]))
+            with patch.dict(os.environ, {"OLLAMA_HOST": "http://localhost:11434"}), \
+                    patch("video_clarity.cli.OllamaLLM", return_value=FakeLLM()) as ollama, \
+                    patch("sys.stdout", new_callable=io.StringIO), \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                code = main([ID, "--transcript", str(path), "--output", str(root / "out"),
+                             "--provider", "ollama", "--model", "llama-test", "--mode", "llm"])
+            self.assertEqual(code, 0)
+            ollama.assert_called_once_with("llama-test", 40, "http://localhost:11434", 12288)
+
+    def test_nvidia_cli_defaults_to_nemotron_model(self):
+        class FakeLLM:
+            model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+            def generate(self, instructions, material):
+                return "NVIDIA notes"
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "input.json"
+            path.write_text(json.dumps([{"text": "A queue processes work in order.", "start": 1}]))
+            with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}, clear=False), \
+                    patch("video_clarity.cli.NvidiaLLM", return_value=FakeLLM()) as nvidia, \
+                    patch("sys.stdout", new_callable=io.StringIO), \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                code = main([ID, "--transcript", str(path), "--output", str(root / "out"),
+                             "--provider", "nvidia", "--mode", "llm"])
+            self.assertEqual(code, 0)
+            nvidia.assert_called_once_with("test-key", "nvidia/nemotron-3.5-super-vl-120b-a12b", 40,
+                                           "https://integrate.api.nvidia.com/v1")
 
     @patch("video_clarity.cli.fetch_transcript")
     def test_batch_continues_after_failure(self, fetch):

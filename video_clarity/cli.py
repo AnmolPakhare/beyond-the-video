@@ -5,7 +5,7 @@ import math
 import sys
 from pathlib import Path
 
-from .core import (ClarityError, OpenAILLM, Transcript, basic_summary, fetch_transcript,
+from .core import (ClarityError, GeminiLLM, NvidiaLLM, OllamaLLM, OpenAILLM, Transcript, basic_summary, fetch_transcript,
                    llm_summary, load_transcript, save_summary, save_transcript, video_id)
 
 
@@ -13,13 +13,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Turn YouTube captions and video frames into understandable learning notes.")
     parser.add_argument("videos", nargs="+", help="YouTube video URLs or IDs")
     parser.add_argument("--mode", choices=("basic", "llm", "vision"), default="basic")
-    parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL"), help="OpenAI model ID for LLM mode")
+    parser.add_argument("--provider", choices=("openai", "gemini", "nvidia", "ollama"),
+                        default=os.environ.get("LLM_PROVIDER", "openai"),
+                        help="LLM provider for llm/vision mode")
+    parser.add_argument("--model", help="Model ID; defaults to the provider-specific model environment variable")
     parser.add_argument("--languages", nargs="+", default=["en"], help="Preferred caption languages, in order")
     parser.add_argument("--output-language", default="English", help="Language for LLM learning notes")
     parser.add_argument("--transcript", type=Path, help="Saved JSON transcript; accepts exactly one video")
     parser.add_argument("--output", type=Path, default=Path("results"))
     parser.add_argument("--chunk-size", type=int, default=12000)
     parser.add_argument("--max-calls", type=int, default=40, help="Maximum logical LLM calls per video (each may retry twice)")
+    parser.add_argument("--ollama-context", type=int, default=12288,
+                        help="Ollama context window in tokens (default: 12288; larger values use more memory)")
     parser.add_argument("--video-file", type=Path, help="Local video instead of a download (vision mode, one video ID/URL)")
     parser.add_argument("--extract-only", action="store_true", help="Save video frames without calling an LLM (vision mode)")
     parser.add_argument("--no-captions", action="store_true", help="Analyze frames without fetching captions (vision mode)")
@@ -43,8 +48,35 @@ def main(argv=None):
         parser.error("--chunk-size must be between 128 and 24000")
     if args.max_calls < 1:
         parser.error("--max-calls must be positive")
-    if args.mode in ("llm", "vision") and not args.extract_only and (not args.model or not os.environ.get("OPENAI_API_KEY")):
-        parser.error("LLM/vision mode requires OPENAI_API_KEY and --model (or OPENAI_MODEL)")
+    if args.ollama_context < 1:
+        parser.error("--ollama-context must be positive")
+    model_name = {"openai": "OPENAI_MODEL", "gemini": "GEMINI_MODEL",
+                  "nvidia": "NVIDIA_MODEL", "ollama": "OLLAMA_MODEL"}[args.provider]
+    if args.model is None:
+        args.model = os.environ.get(model_name)
+        if not args.model and args.provider == "nvidia":
+            args.model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    api_key = os.environ.get({"openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
+                             "nvidia": "NVIDIA_API_KEY"}.get(args.provider, ""))
+    if args.mode in ("llm", "vision") and not args.extract_only:
+        if not args.model:
+            parser.error(f"LLM/vision mode requires --model (or {model_name})")
+        if args.provider != "ollama" and not api_key:
+            key_name = {"openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
+                        "nvidia": "NVIDIA_API_KEY"}[args.provider]
+            parser.error(f"LLM/vision mode requires {key_name}")
+
+    def create_llm():
+        if args.provider == "ollama":
+            return OllamaLLM(args.model, args.max_calls,
+                             os.environ.get("OLLAMA_HOST") or "http://localhost:11434",
+                             args.ollama_context)
+        if args.provider == "nvidia":
+            return NvidiaLLM(api_key, args.model, args.max_calls,
+                             os.environ.get("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1")
+        llm_class = OpenAILLM if args.provider == "openai" else GeminiLLM
+        return llm_class(api_key, args.model, args.max_calls)
+
     failures = 0
     for value in args.videos:
         try:
@@ -67,24 +99,31 @@ def main(argv=None):
                 print(f"Saved {len(transcript.segments)} caption segments: {saved}", file=sys.stderr)
             visual_metadata = None
             if args.mode == "vision":
-                from .vision import analyze_video, prepare_frames
-                print("Extracting video frames...", file=sys.stderr)
-                manifest, manifest_path = prepare_frames(identifier, args.output, args.video_file,
-                                                        args.frame_interval, args.max_frames, args.max_download_mb)
-                print(f"Saved {len(manifest['frames'])} frames: {manifest_path}", file=sys.stderr)
+                from .vision import analyze_video, load_existing_frames, prepare_frames
+                existing = load_existing_frames(identifier, args.output)
+                if existing is not None:
+                    manifest, manifest_path = existing
+                    print(f"Reusing {len(manifest['frames'])} existing frames: {manifest_path}", file=sys.stderr)
+                else:
+                    print("Extracting video frames...", file=sys.stderr)
+                    manifest, manifest_path = prepare_frames(identifier, args.output, args.video_file,
+                                                            args.frame_interval, args.max_frames, args.max_download_mb)
+                    print(f"Saved {len(manifest['frames'])} frames: {manifest_path}", file=sys.stderr)
                 if args.extract_only:
                     print(f"{manifest_path} (extraction only; no visual interpretation or summary generated)")
                     continue
-                llm = OpenAILLM(os.environ["OPENAI_API_KEY"], args.model, args.max_calls)
+                llm = create_llm()
                 summary, visual_metadata = analyze_video(transcript, manifest, args.output, llm,
                                                         args.output_language, args.chunk_size)
             elif args.mode == "llm":
-                llm = OpenAILLM(os.environ["OPENAI_API_KEY"], args.model, args.max_calls)
+                llm = create_llm()
                 summary = llm_summary(transcript, llm, args.output_language, args.chunk_size)
             else:
                 summary = basic_summary(transcript)
-            print(save_summary(transcript, summary, args.mode, args.output,
-                               args.model if args.mode in ("llm", "vision") else None, visual_metadata))
+            summary_path = save_summary(transcript, summary, args.mode, args.output,
+                                        args.model if args.mode in ("llm", "vision") else None, visual_metadata)
+            print(summary_path)
+            print(summary_path.with_suffix(".html"))
         except (ClarityError, OSError) as exc:
             failures += 1
             print(f"Error for {value}: {exc}", file=sys.stderr)

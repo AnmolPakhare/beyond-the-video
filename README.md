@@ -9,16 +9,16 @@ Use it to review educational videos, revisit technical tutorials, or collect not
 | Mode | What you get | What you need |
 | --- | --- | --- |
 | Basic (default) | Selected transcript excerpts from across the video, with timestamp links | Internet access for YouTube captions; no LLM API key |
-| LLM | A plain-language overview, main ideas, concept explanations, added examples, and takeaways | An OpenAI API key and a compatible model ID |
-| Vision | Captions plus visual analysis of sampled frames: diagrams, visible code, slides, and demo states | Video dependencies, an OpenAI API key, and a model that supports image input |
+| LLM | Comprehensive plain-language learning notes, with Mermaid diagrams when they clarify concepts | An OpenAI or Gemini API key, or a running Ollama server, and a compatible model ID |
+| Vision | Captions plus visual analysis of sampled frames: diagrams, visible code, slides, and demo states | Video dependencies, an OpenAI or Gemini API key or running Ollama server, and a model that supports image input |
 
-All modes can reuse a saved JSON transcript. Basic mode works fully offline with saved input. LLM mode still contacts OpenAI.
+All modes can reuse a saved JSON transcript. Basic mode works fully offline with saved input. LLM and vision modes contact the selected provider.
 Vision mode can use a YouTube download or a local video file. Its `--extract-only` option saves frames without an API key; this option does not interpret the frames or generate a summary.
 
 ## What it does
 
 - Retrieves manual or automatic YouTube captions with timestamps and language preferences.
-- **LLM mode:** explains the main ideas in everyday language, defines concepts, and adds clearly labeled teaching examples using OpenAI.
+- **LLM mode:** explains the main ideas in everyday language, defines concepts, and adds clearly labeled teaching examples using OpenAI or Gemini.
 - **Basic mode:** selects representative transcript excerpts from across the video without an API key. This is an extractive preview, not a plain-language rewrite.
 - Processes long transcripts in sections and combines notes without silently dropping the end of the video.
 - Saves captions before summarization and supports saved JSON input for repeatable, offline tests.
@@ -43,16 +43,16 @@ The application runs locally in your terminal and writes its results to files.
 | **Python 3.10+** | Application language and runtime |
 | **youtube-transcript-api** (`>=1.2,<2`) | Retrieves manual or automatically generated YouTube captions and their timestamps |
 | **Requests** | Supplies the HTTP session with timeouts for caption retrieval; installed through `youtube-transcript-api` |
-| **OpenAI Responses API** (optional) | Generates simple explanations and teaching examples in LLM mode; the user selects the model |
+| **OpenAI Responses API, Gemini API, or Ollama** (optional) | Generates simple explanations and teaching examples in LLM mode; the user selects the provider and model |
 | **yt-dlp** (vision extra) | Downloads a video stream up to 1080p for frame analysis |
 | **OpenCV headless / NumPy** (vision extra) | Decodes local video, samples frames, and saves JPEG images without opening a desktop window |
-| **Python standard library** | `argparse` handles CLI arguments; `urllib.request` sends OpenAI requests; `dataclasses`, `json`, and `pathlib` manage transcript data and files; `re` and `collections.Counter` support basic excerpt selection |
+| **Python standard library** | `argparse` handles CLI arguments; `urllib.request` sends provider requests; `dataclasses`, `json`, and `pathlib` manage transcript data and files; `re` and `collections.Counter` support basic excerpt selection |
 | **Markdown and JSON** | Store readable notes, structured summary output, and reusable transcripts on disk |
 | **pip, venv, and setuptools** | Install dependencies, isolate the Python environment, and package the `video-clarity` command |
 | **unittest and unittest.mock** | Test parsing, summarization flow, exports, retries, and errors without paid API calls |
 | **GitHub Actions** | Runs the automated tests on Python 3.10, 3.12, and 3.13 |
 
-OpenAI requests use Python's built-in HTTP client. The project does not require the OpenAI Python SDK, LangChain, a database, or a web server.
+Provider requests use Python's built-in HTTP client. The project does not require an OpenAI or Google SDK, LangChain, a database, or a web server.
 
 ## How it works
 
@@ -60,7 +60,7 @@ OpenAI requests use Python's built-in HTTP client. The project does not require 
 2. **Get the transcript.** Retrieve captions from YouTube or load a saved JSON transcript. Clean the text and validate its timestamps.
 3. **Save the source.** Write the transcript to disk before summarization so it can be reused if a later API request fails.
 4. **Create the notes.** Basic mode selects excerpts across the video. LLM mode summarizes transcript sections. Vision mode also extracts video frames, analyzes images in batches of four, and combines visual observations with spoken notes. Generated examples stay separately labeled.
-5. **Export the results.** Save Markdown and JSON summaries, with timestamp links back to the video.
+5. **Export the results.** Save Markdown, HTML, and JSON summaries, with timestamp links back to the video. HTML renders Mermaid diagrams and links to sampled frames.
 
 ## Project structure
 
@@ -114,20 +114,20 @@ Install the video dependencies in your virtual environment:
 python -m pip install -e ".[vision]"
 ```
 
-Set `OPENAI_API_KEY` and `OPENAI_MODEL` as described below. For vision mode, the selected model must accept image inputs through the Responses API.
+Set an API key and model for your provider. OpenAI remains the default; Gemini and Ollama can be selected with `--provider gemini` and `--provider ollama`. For vision mode, the selected model must accept image inputs.
 
 ```sh
 video-clarity "https://www.youtube.com/watch?v=NuWRAiYnjxw" --mode vision --output results/vision
 ```
 
-This downloads the video, saves sampled frames, analyzes diagrams and visible code, and produces notes that distinguish spoken claims, visual evidence, and generated examples. Readable on-screen code is requested in fenced code blocks; it is never executed. The video download is temporary; extracted JPEGs remain in the output directory.
+This downloads the video, saves sampled frames, analyzes diagrams and visible code, and produces notes that distinguish spoken claims, visual evidence, and generated examples. Readable on-screen code is requested in fenced code blocks; it is never executed. The video download is temporary; extracted JPEGs remain in the output directory. On reruns, valid saved frames are reused so processing continues to analysis without downloading and extracting again.
 
 Additional files in vision mode:
 
 - `VIDEO_ID.frames.json`: sampled timestamps, timing source, frame paths, and any decode failures.
-- `VIDEO_ID.frames-*/frame-*.jpg`: the actual images supplied to the model. Each extraction uses a new folder.
+- `VIDEO_ID.frames-*/frame-*.jpg`: the actual images supplied to the model. Each new extraction uses a new folder.
 - `VIDEO_ID.visual-notes.json`: observations from each image batch. Completed batches remain saved if a later API request fails.
-- `VIDEO_ID.summary.md` and `.summary.json`: combined notes and visual-analysis metadata. The Markdown includes links to the saved frames.
+- `VIDEO_ID.summary.md`, `.summary.html`, and `.summary.json`: combined notes and visual-analysis metadata. Both document formats include links to the saved frames; Mermaid diagrams in HTML are rendered using Mermaid from jsDelivr.
 
 ```sh
 # Inspect extracted frames first, without an API key or LLM charges
@@ -145,7 +145,25 @@ video-clarity NuWRAiYnjxw --mode vision --frame-interval 5 --max-frames 80 --max
 
 By default, the tool targets one frame every 15 seconds, with a cap of 40 frames. If the cap is reached, samples are spread across the entire video rather than stopping early. `--max-frames` accepts 2–200. `--max-download-mb` defaults to 500 MiB. Local files should contain the same footage and timeline as the supplied YouTube ID so timestamp links remain useful.
 
-Vision mode sends sampled images as well as notes/captions to OpenAI. Image analysis incurs API usage charges. `--max-calls` is shared across image analysis and text synthesis for each video. Download failures may require updating yt-dlp or installing a supported JavaScript runtime such as Node.js or Deno; a local MP4 with H.264 video is another supported input.
+Vision mode sends sampled images as well as notes/captions to the selected provider. Remote providers may charge for image analysis; Ollama runs on its configured server. `--max-calls` is shared across image analysis and text synthesis for each video. Download failures may require updating yt-dlp or installing a supported JavaScript runtime such as Node.js or Deno; a local MP4 with H.264 video is another supported input.
+
+### Use a local Ollama model
+
+Start Ollama, download a model, then select it with `--provider ollama`. No API key is required. The default server URL is `http://localhost:11434`; override it with `OLLAMA_HOST` if your Ollama server uses another address. Ollama requests use a 12,288-token context by default to handle longer transcripts; change this with `--ollama-context` if your model or available memory requires a different size. A larger context uses more memory. For vision mode, choose an Ollama model that supports images.
+
+```powershell
+ollama pull llama3.2
+$env:OLLAMA_MODEL = 'llama3.2'
+video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider ollama --mode llm
+```
+
+Or specify the model directly:
+
+```powershell
+video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider ollama --model llama3.2 --mode llm
+```
+
+Ollama requests use its local `/api/chat` endpoint. This project sends transcript text and, in vision mode, sampled frame images to the configured Ollama server.
 
 ## Try transcript-only mode
 
@@ -157,13 +175,16 @@ This runs basic mode without an LLM key. Results are written to `results/`:
 
 - `NuWRAiYnjxw.transcript.json`: the retrieved transcript and metadata.
 - `NuWRAiYnjxw.summary.md`: readable notes with video links.
+- `NuWRAiYnjxw.summary.html`: a styled page suitable for browser reading or printing.
 - `NuWRAiYnjxw.summary.json`: mode, model, source metadata, and Markdown content.
+
+LLM and vision modes request thorough, source-grounded notes rather than a brief synopsis, and include Mermaid diagrams only where a process or relationship benefits from one. The HTML document loads Mermaid from jsDelivr to render these diagrams; the rest of the page remains readable if that script is unavailable.
 
 Rerunning the same video into the same output directory replaces those files. Use a different `--output` directory to preserve a previous run.
 
 ## Plain-language explanations and examples
 
-Set your API key in the terminal locally. Do not paste it into chat or commit it. Choose an OpenAI model available to your API account that supports the Responses API; model selection is explicit.
+Set your API key in the terminal locally. Do not paste it into chat or commit it. Model selection is explicit.
 
 Windows PowerShell:
 
@@ -171,6 +192,40 @@ Windows PowerShell:
 $env:OPENAI_API_KEY = 'YOUR_API_KEY'
 $env:OPENAI_MODEL = 'YOUR_MODEL_ID'
 video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --mode llm
+```
+
+NVIDIA:
+
+```powershell
+$env:NVIDIA_API_KEY = 'YOUR_NVIDIA_API_KEY'
+video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider nvidia --mode llm
+```
+
+NVIDIA mode defaults to `nvidia/nemotron-3.5-super-vl-120b-a12b`. Override it with `--model` or `NVIDIA_MODEL`; set `NVIDIA_BASE_URL` to use a compatible NVIDIA OpenAI chat-completions endpoint.
+
+Gemini:
+
+```powershell
+$env:GEMINI_API_KEY = 'YOUR_GEMINI_API_KEY'
+$env:GEMINI_MODEL = 'gemini-2.5-flash'
+video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini --mode llm
+```
+
+For Gemini vision mode, use a model that your key exposes through `generateContent` and that accepts image input. `gemini-2.5-flash` is a supported starting point:
+
+```powershell
+video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini --model gemini-2.5-flash --mode vision --output results\gemini-vision
+```
+
+If a Gemma model returns HTTP 404, it is not available for that API key or endpoint. List the models available to your key before selecting one:
+
+```powershell
+Invoke-RestMethod `
+  -Uri 'https://generativelanguage.googleapis.com/v1beta/models' `
+  -Headers @{ 'x-goog-api-key' = $env:GEMINI_API_KEY } |
+  Select-Object -ExpandProperty models |
+  Where-Object { $_.supportedGenerationMethods -contains 'generateContent' } |
+  Select-Object name, supportedGenerationMethods
 ```
 
 macOS/Linux:
@@ -183,7 +238,7 @@ video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --mode llm
 
 The resulting notes contain an overview, main ideas, concepts explained, added examples, and takeaways. Prompts require the model to distinguish the speaker's claims from generated teaching examples. This is a prompting safeguard, not a factuality guarantee; verify important claims against the timestamped source.
 
-LLM mode sends caption text and intermediate notes to OpenAI and can incur API charges. Requests set `store: false`. The default limit is 40 logical requests per video; each request may retry twice on rate limits or transient server errors. This is a request limit, not a currency budget. The tool does not read `.env` files automatically.
+LLM mode sends caption text and intermediate notes to the selected provider. Remote APIs may incur charges; local Ollama usage depends on your machine. The default limit is 40 logical requests per video; each request may retry twice on rate limits or transient server errors. This is a request limit, not a currency budget. The tool does not read `.env` files automatically.
 
 ## More examples
 
@@ -219,5 +274,5 @@ python -m unittest discover -s tests -v
 
 The automated tests use synthetic captions, generated video clips, and mocked LLM responses; no network or paid API calls are required. They cover URL validation, chunk coverage, real video decoding, frame timestamps, image request payloads, exports, partial failures, retries, and incomplete LLM output. Install `.[vision]` to run the decoder tests; otherwise those tests are skipped. GitHub Actions installs the vision extra and runs the tests on Python 3.10, 3.12, and 3.13.
 
-The implementation uses the current [`youtube-transcript-api` interface](https://github.com/jdepoix/youtube-transcript-api) and the [OpenAI Responses API](https://developers.openai.com/api/reference/typescript/resources/beta/subresources/responses/methods/create).
-Video analysis uses [yt-dlp](https://github.com/yt-dlp/yt-dlp), [OpenCV VideoCapture](https://docs.opencv.org/4.x/d8/dfe/classcv_1_1VideoCapture.html), and [OpenAI image inputs](https://developers.openai.com/api/docs/guides/images-vision).
+The implementation uses the current [`youtube-transcript-api` interface](https://github.com/jdepoix/youtube-transcript-api), the [OpenAI Responses API](https://developers.openai.com/api/reference/typescript/resources/beta/subresources/responses/methods/create), and the [Gemini generateContent API](https://ai.google.dev/api/generate-content).
+Video analysis uses [yt-dlp](https://github.com/yt-dlp/yt-dlp), [OpenCV VideoCapture](https://docs.opencv.org/4.x/d8/dfe/classcv_1_1VideoCapture.html), and image inputs supported by the selected provider.

@@ -6,6 +6,7 @@ import base64
 import json
 import math
 import re
+import sys
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass
@@ -14,9 +15,34 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
+from .html_export import render_page
+
 
 class ClarityError(Exception):
     """An actionable error suitable for display without a traceback."""
+
+
+class ImageInputUnavailable(ClarityError):
+    """The provider is up but currently rejects requests that contain images."""
+
+
+def new_usage() -> dict:
+    """Token totals reported by the provider; counts it does not report stay 0."""
+    return {"requests": 0, "input_tokens": 0, "image_tokens": 0, "output_tokens": 0, "thinking_tokens": 0}
+
+
+def _add_usage(usage: dict, input_tokens=0, output_tokens=0, thinking_tokens=0, image_tokens=0) -> None:
+    usage["requests"] += 1
+    for key, value in (("input_tokens", input_tokens), ("output_tokens", output_tokens),
+                       ("thinking_tokens", thinking_tokens), ("image_tokens", image_tokens)):
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            usage[key] += value
+
+
+def format_usage(usage: dict) -> str:
+    text = (f"{usage['requests']} requests, {usage['input_tokens']:,} input tokens "
+            f"({usage['image_tokens']:,} from images), {usage['output_tokens']:,} output tokens")
+    return text + (f" (+{usage['thinking_tokens']:,} thinking)" if usage["thinking_tokens"] else "")
 
 
 @dataclass(frozen=True)
@@ -193,6 +219,7 @@ class OpenAILLM:
             raise ClarityError("--max-calls must be positive.")
         self.api_key, self.model = api_key, model
         self.max_calls, self.calls = max_calls, 0
+        self.usage = new_usage()
 
     def generate(self, instructions: str, material: str) -> str:
         return self._request(instructions, material)
@@ -210,12 +237,12 @@ class OpenAILLM:
             raise ClarityError("LLM call limit reached. Increase --max-calls. Extracted source files remain saved.")
         self.calls += 1
         payload = json.dumps({"model": self.model, "instructions": instructions,
-                              "input": material, "store": False, "max_output_tokens": 6000}).encode()
+                              "input": material, "store": False, "max_output_tokens": 16000}).encode()
         request = Request("https://api.openai.com/v1/responses", data=payload,
                           headers={"Authorization": "Bearer " + self.api_key, "Content-Type": "application/json"})
         for attempt in range(3):
             try:
-                with urlopen(request, timeout=120) as response:
+                with urlopen(request, timeout=300) as response:
                     data = json.load(response)
                 break
             except HTTPError as exc:
@@ -227,6 +254,12 @@ class OpenAILLM:
                 raise ClarityError("Could not reach the LLM service. Transcript is saved; retry later.") from exc
             except ValueError as exc:
                 raise ClarityError("The LLM service returned invalid JSON.") from exc
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if isinstance(usage, dict):
+            details = usage.get("output_tokens_details")
+            reasoning = details.get("reasoning_tokens", 0) if isinstance(details, dict) else 0
+            _add_usage(self.usage, usage.get("input_tokens"),
+                       (usage.get("output_tokens") or 0) - (reasoning if isinstance(reasoning, int) else 0), reasoning)
         if not isinstance(data, dict) or data.get("status") != "completed":
             raise ClarityError("The LLM response was incomplete. No partial summary was accepted.")
         text = "\n".join(part.get("text", "") for item in data.get("output", [])
@@ -249,6 +282,7 @@ class NvidiaLLM:
         self.api_key, self.model = api_key, model
         self.base_url = base_url.rstrip("/")
         self.max_calls, self.calls = max_calls, 0
+        self.usage = new_usage()
 
     def generate(self, instructions: str, material: str) -> str:
         return self._request(instructions, [{"role": "user", "content": material}])
@@ -266,13 +300,13 @@ class NvidiaLLM:
             raise ClarityError("LLM call limit reached. Increase --max-calls. Extracted source files remain saved.")
         self.calls += 1
         payload = json.dumps({"model": self.model, "messages": [{"role": "system", "content": instructions}, *messages],
-                              "stream": False, "max_tokens": 6000}).encode()
+                              "stream": False, "max_tokens": 8192}).encode()
         request = Request(self.base_url + "/chat/completions", data=payload,
                           headers={"Authorization": "Bearer " + self.api_key,
                                    "Accept": "application/json", "Content-Type": "application/json"})
         for attempt in range(3):
             try:
-                with urlopen(request, timeout=120) as response:
+                with urlopen(request, timeout=300) as response:
                     data = json.load(response)
                 break
             except HTTPError as exc:
@@ -284,7 +318,7 @@ class NvidiaLLM:
                     continue
                 detail = f" NVIDIA says: {message}" if message else ""
                 if safety_outage:
-                    raise ClarityError(
+                    raise ImageInputUnavailable(
                         f"NVIDIA request failed (HTTP {exc.code}).{detail} NVIDIA's image safety screening is down, "
                         "so requests with frames are rejected. Retry vision mode later, use --mode llm, "
                         "or use another provider. Extracted frames remain saved."
@@ -297,6 +331,9 @@ class NvidiaLLM:
                 raise ClarityError("Could not reach the NVIDIA LLM service. Transcript is saved; retry later.") from exc
             except ValueError as exc:
                 raise ClarityError("The NVIDIA LLM service returned invalid JSON.") from exc
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if isinstance(usage, dict):
+            _add_usage(self.usage, usage.get("prompt_tokens"), usage.get("completion_tokens"))
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not choices:
             raise ClarityError("The NVIDIA LLM response was incomplete. No partial summary was accepted.")
@@ -338,6 +375,7 @@ class GeminiLLM:
             raise ClarityError("--max-calls must be positive.")
         self.api_key, self.model = api_key, model
         self.max_calls, self.calls = max_calls, 0
+        self.usage = new_usage()
 
     def generate(self, instructions: str, material: str) -> str:
         return self._request(instructions, [{"text": material}])
@@ -357,14 +395,14 @@ class GeminiLLM:
         payload = json.dumps({
             "systemInstruction": {"parts": [{"text": instructions}]},
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"maxOutputTokens": 6000},
+            "generationConfig": {"maxOutputTokens": 16000},
         }).encode()
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         request = Request(url, data=payload,
                           headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"})
         for attempt in range(3):
             try:
-                with urlopen(request, timeout=120) as response:
+                with urlopen(request, timeout=300) as response:
                     data = json.load(response)
                 break
             except HTTPError as exc:
@@ -392,11 +430,20 @@ class GeminiLLM:
                 raise ClarityError("Could not reach the Gemini service. Transcript is saved; retry later.") from exc
             except ValueError as exc:
                 raise ClarityError("The Gemini service returned invalid JSON.") from exc
+        usage = data.get("usageMetadata") if isinstance(data, dict) else None
+        if isinstance(usage, dict):
+            image_tokens = sum(item.get("tokenCount", 0) for item in usage.get("promptTokensDetails", [])
+                               if isinstance(item, dict) and item.get("modality") == "IMAGE"
+                               and isinstance(item.get("tokenCount"), int))
+            _add_usage(self.usage, usage.get("promptTokenCount"), usage.get("candidatesTokenCount"),
+                       usage.get("thoughtsTokenCount"), image_tokens)
         text = "\n".join(part.get("text", "") for candidate in data.get("candidates", [])
                          for part in candidate.get("content", {}).get("parts", [])
                          if isinstance(part, dict)).strip()
         if not text:
             raise ClarityError("The Gemini response contained no summary text.")
+        if any(candidate.get("finishReason") == "MAX_TOKENS" for candidate in data["candidates"]):
+            print("Warning: Gemini reached its output limit, so part of the notes may be cut off.", file=sys.stderr)
         return text
 
 
@@ -413,6 +460,7 @@ class OllamaLLM:
         self.host = host.rstrip("/")
         self.num_ctx = num_ctx
         self.max_calls, self.calls = max_calls, 0
+        self.usage = new_usage()
 
     def generate(self, instructions: str, material: str) -> str:
         return self._request(instructions, material)
@@ -463,6 +511,7 @@ class OllamaLLM:
                                 parts.append(text_part)
                         if data.get("done") is True:
                             complete = True
+                            _add_usage(self.usage, data.get("prompt_eval_count"), data.get("eval_count"))
                     if not complete:
                         raise ClarityError("The Ollama response was incomplete. No partial summary was accepted.")
                     data = {"message": {"content": "".join(parts)}, "done": True}
@@ -520,7 +569,32 @@ GROUNDING = (
 )
 
 
-def llm_summary(transcript: Transcript, llm, output_language: str = "English", chunk_size: int = 12000) -> str:
+# Shared by LLM and vision modes. The subject is unknown, so the structure has to follow the content.
+NOTE_STYLE = (
+    "Write comprehensive, beginner-friendly Markdown learning notes in {language}. Start with one # title naming the "
+    "topic. The reader wants to learn the topic as thoroughly as the video teaches it, not read a short summary. "
+    "First work out what kind of video this is and let that decide the structure: steps for a tutorial, ideas and "
+    "how they build on each other for a lecture, arguments and evidence for a talk, criteria and verdicts for a "
+    "comparison. Begin with a short overview and what the reader will learn, end with a concise recap, and leave out "
+    "sections that would have nothing to say. Preserve every major topic, important detail, reasoning step, example, "
+    "comparison, caveat and conclusion. Define technical terms before relying on them, explain how ideas connect and "
+    "why steps or decisions matter, and do not pad with repetition. "
+)
+
+BEYOND_VIDEO = (
+    "Also use your own knowledge to deepen understanding where the video assumes background, moves fast or leaves a "
+    "gap: missing prerequisites, the intuition or reason behind an idea, a small worked example or runnable code, "
+    "common mistakes, trade-offs, or a correction when the video is wrong or outdated. Put every such addition in a "
+    "blockquote that starts with '> **Beyond the video:**', with '>' on each of its lines, next to the part it "
+    "explains. Add only what you are confident is correct, never give it a video timestamp, and never present it as "
+    "something the video said or showed; this is the only place where facts not in the supplied material belong. "
+    "Where a process, hierarchy, comparison or relationship is clearer visually and no snapshot already shows it, "
+    "include a concise fenced ```mermaid diagram with readable quoted labels, and explain it in prose. "
+)
+
+
+def caption_notes(transcript: Transcript, llm, chunk_size: int = 12000) -> str:
+    """Timestamped caption material that fits one request: the transcript itself, or condensed section notes."""
     chunks = chunk_transcript(transcript.segments, chunk_size)
     notes = chunks
     if len(chunks) > 1:
@@ -543,25 +617,18 @@ def llm_summary(transcript: Transcript, llm, output_language: str = "English", c
                      "Do not introduce examples or new claims.", "\n\n".join(group)) for group in groups]
         if len("\n\n".join(notes)) > 24000:
             raise ClarityError("Notes could not be reduced to the input limit; try smaller chunks.")
-    instructions = GROUNDING + (
-        f"Write comprehensive, well-structured Markdown learning notes in {output_language}. "
-        "Assume the reader wants to learn the topic as thoroughly as the video teaches it, not just read a short summary. "
-        "Explain the material in beginner-friendly language, defining technical terms before relying on them. "
-        "Preserve every major topic, important detail, reasoning step, process, example, comparison, caveat, "
-        "and conclusion from the supplied notes; explain how ideas connect and why steps or decisions matter. "
-        "Do not pad with repetition or claim details absent from the source. Use descriptive headings and lists. "
-        "Include an overview and learning objectives; a detailed, logically ordered walkthrough; key concepts "
-        "and their relationships; source examples and evidence; practical implications or trade-offs when discussed; "
-        "2-3 additional everyday examples explicitly labeled as generated illustrations; and a concise recap. "
-        "Cite important source claims near the relevant explanation. Where a process, hierarchy, comparison, or "
-        "system relationship is clearer visually, include a concise Mermaid diagram in a fenced ```mermaid block. "
-        "Use only relationships supported by the source, make labels readable, explain the diagram in prose, and "
-        "omit diagrams when they add no clarity. Keep source facts separate from generated teaching material. "
+    return "\n\n".join(notes)
+
+
+def llm_summary(transcript: Transcript, llm, output_language: str = "English", chunk_size: int = 12000) -> str:
+    notes = caption_notes(transcript, llm, chunk_size)
+    instructions = GROUNDING + NOTE_STYLE.format(language=output_language) + BEYOND_VIDEO + (
+        "Cite important source claims near the relevant explanation. "
         f"For citations use [m:ss](https://youtu.be/{transcript.video_id}?t=SECONDS), "
         "converting only timestamps supplied in the material into seconds. Do not invent timestamps. "
         "Do not include external URLs other than these video citations."
     )
-    return llm.generate(instructions, "\n\n".join(notes))
+    return llm.generate(instructions, notes)
 
 
 def save_transcript(transcript: Transcript, output: Path) -> Path:
@@ -571,14 +638,26 @@ def save_transcript(transcript: Transcript, output: Path) -> Path:
     return path
 
 
+def _source_note(visual_metadata: dict | None) -> str:
+    if not visual_metadata:
+        return "These notes use spoken captions. Visual-only information is not included."
+    analyzed = visual_metadata.get("analyzed_frame_count", visual_metadata.get("frame_count"))
+    if analyzed == 0:
+        return ("The video frames could not be analyzed because the model provider rejected image input, so these "
+                "notes use spoken captions only. Visual-only information is not included.")
+    if analyzed is not None and analyzed < visual_metadata.get("frame_count", analyzed):
+        return (f"These notes combine available captions with {analyzed} of {visual_metadata['frame_count']} sampled "
+                "video frames; the provider rejected image input for the rest. Brief visuals between samples may be missed.")
+    return "These notes combine available captions with sampled video frames. Brief visuals between samples may be missed."
+
+
 def save_summary(transcript: Transcript, summary: str, mode: str, output: Path, model: str | None = None,
-                 visual_metadata: dict | None = None) -> Path:
+                 visual_metadata: dict | None = None, token_usage: dict | None = None) -> Path:
     output.mkdir(parents=True, exist_ok=True)
     header = (f"# VideoClarity learning notes\n\n"
               f"Video: https://www.youtube.com/watch?v={transcript.video_id}\n\n"
               f"Source: {transcript.source} · Caption language: {transcript.language} · Mode: {mode}\n\n"
-              + ("These notes combine available captions with sampled video frames. Brief visuals between samples may be missed.\n\n"
-                 if visual_metadata else "These notes use spoken captions. Visual-only information is not included.\n\n"))
+              + _source_note(visual_metadata) + "\n\n")
     path = output / f"{transcript.video_id}.summary.md"
     path.write_text(header + summary + "\n", encoding="utf-8")
     (output / f"{transcript.video_id}.summary.html").write_text(
@@ -588,184 +667,15 @@ def save_summary(transcript: Transcript, summary: str, mode: str, output: Path, 
             "summary_markdown": summary, "segment_count": len(transcript.segments)}
     if visual_metadata:
         data["visual_analysis"] = visual_metadata
+    if token_usage:
+        data["token_usage"] = token_usage
     (output / f"{transcript.video_id}.summary.json").write_text(
         json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
 
 
-def _safe_markdown_url(value: str) -> str | None:
-    value = value.strip()
-    parsed = urlparse(value)
-    if parsed.scheme == "https" and parsed.hostname in (
-            "youtube.com", "www.youtube.com", "youtu.be", "m.youtube.com"):
-        return value
-    if parsed.scheme or parsed.netloc or value.startswith(("/", "\\")):
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9._/#-]+", value):
-        return None
-    if any(part == ".." for part in value.split("/")):
-        return None
-    return value
-
-
-def _render_inline_markdown(text: str) -> str:
-    token = re.compile(r"(!?\[[^\]]*\]\([^)]+\)|`[^`\n]+`|\*\*.+?\*\*|__.+?__|\*[^*\n]+\*|_[^_\n]+_)")
-    result = []
-    offset = 0
-    for match in token.finditer(text):
-        result.append(html.escape(text[offset:match.start()]))
-        value = match.group()
-        link = re.fullmatch(r"(!?)\[([^\]]*)\]\(([^)]+)\)", value)
-        if link:
-            target = _safe_markdown_url(link.group(3))
-            label = _render_inline_markdown(link.group(2))
-            if target is None:
-                result.append(label)
-            elif link.group(1):
-                result.append(f'<img src="{html.escape(target, quote=True)}" alt="{html.escape(link.group(2), quote=True)}">')
-            else:
-                result.append(f'<a href="{html.escape(target, quote=True)}">{label}</a>')
-        elif value.startswith("`"):
-            result.append(f"<code>{html.escape(value[1:-1])}</code>")
-        elif value.startswith(("**", "__")):
-            result.append(f"<strong>{_render_inline_markdown(value[2:-2])}</strong>")
-        else:
-            result.append(f"<em>{_render_inline_markdown(value[1:-1])}</em>")
-        offset = match.end()
-    result.append(html.escape(text[offset:]))
-    return "".join(result)
-
-
-def _render_markdown_body(markdown: str) -> str:
-    lines = markdown.splitlines()
-    blocks = []
-    paragraph = []
-    list_tag = None
-    code = []
-    code_language = None
-    in_code = False
-
-    def flush_paragraph():
-        if paragraph:
-            blocks.append("<p>" + _render_inline_markdown(" ".join(paragraph)) + "</p>")
-            paragraph.clear()
-
-    def close_list():
-        nonlocal list_tag
-        if list_tag:
-            blocks.append(f"</{list_tag}>")
-            list_tag = None
-
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        fence = re.match(r"^\s*```([\w+-]*)\s*$", line)
-        if fence:
-            if in_code:
-                source = "\n".join(code)
-                if code_language == "mermaid":
-                    blocks.append(f'<pre class="mermaid">{html.escape(source)}</pre>')
-                else:
-                    language_class = f' class="language-{html.escape(code_language, quote=True)}"' if code_language else ""
-                    blocks.append(f"<pre><code{language_class}>{html.escape(source)}</code></pre>")
-                code, code_language, in_code = [], None, False
-            else:
-                flush_paragraph()
-                close_list()
-                code_language = fence.group(1).lower()
-                in_code = True
-            index += 1
-            continue
-        if in_code:
-            code.append(line)
-            index += 1
-            continue
-        if not line.strip():
-            flush_paragraph()
-            close_list()
-            index += 1
-            continue
-        heading = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
-        if heading:
-            flush_paragraph()
-            close_list()
-            level = len(heading.group(1))
-            blocks.append(f"<h{level}>{_render_inline_markdown(heading.group(2))}</h{level}>")
-        elif re.match(r"^\s*(---+|___+|\*\*\*+)\s*$", line):
-            flush_paragraph()
-            close_list()
-            blocks.append("<hr>")
-        elif line.lstrip().startswith(">"):
-            flush_paragraph()
-            close_list()
-            quote = []
-            while index < len(lines) and lines[index].lstrip().startswith(">"):
-                quote.append(lines[index].lstrip()[1:].strip())
-                index += 1
-            blocks.append("<blockquote><p>" + _render_inline_markdown(" ".join(quote)) + "</p></blockquote>")
-            continue
-        else:
-            item = re.match(r"^\s*(?:[-*+]\s+|(\d+)\.\s+)(.+)$", line)
-            if item:
-                flush_paragraph()
-                tag = "ol" if item.group(1) else "ul"
-                if list_tag != tag:
-                    close_list()
-                    blocks.append(f"<{tag}>")
-                    list_tag = tag
-                blocks.append(f"<li>{_render_inline_markdown(item.group(2))}</li>")
-            else:
-                close_list()
-                paragraph.append(line.strip())
-        index += 1
-    if in_code:
-        blocks.append(f"<pre><code>{html.escape(chr(10).join(code))}</code></pre>")
-    flush_paragraph()
-    close_list()
-    return "\n".join(blocks)
-
-
 def render_summary_html(transcript: Transcript, summary: str, mode: str, model: str | None,
                         visual_metadata: dict | None = None) -> str:
-    video_url = f"https://www.youtube.com/watch?v={transcript.video_id}"
-    source_note = ("These notes combine available captions with sampled video frames. Brief visuals between "
-                   "samples may be missed." if visual_metadata else
-                   "These notes use spoken captions. Visual-only information is not included.")
-    model_note = f" · Model: {model}" if model else ""
-    body = _render_markdown_body(summary)
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>VideoClarity learning notes · {html.escape(transcript.video_id)}</title>
-<style>
-:root {{ color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.65; }}
-body {{ max-width: 900px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }}
-header {{ border-bottom: 1px solid #8886; margin-bottom: 2rem; padding-bottom: 1rem; }}
-header p, .meta {{ color: #777; }}
-h1, h2, h3 {{ line-height: 1.25; margin-top: 1.8em; }}
-a {{ color: #3978d4; }}
-pre {{ overflow-x: auto; padding: 1rem; border-radius: .5rem; background: #8882; }}
-code {{ font-family: ui-monospace, monospace; }}
-blockquote {{ border-left: 4px solid #8888; margin-left: 0; padding-left: 1rem; }}
-img {{ max-width: 100%; height: auto; }}
-li {{ margin: .35rem 0; }}
-.mermaid {{ text-align: center; }}
-@media print {{ body {{ max-width: none; }} a {{ color: inherit; }} }}
-</style>
-<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
-<script>if (window.mermaid) mermaid.initialize({{startOnLoad: true, securityLevel: "strict", theme: "default"}});</script>
-</head>
-<body>
-<header>
-<h1>VideoClarity learning notes</h1>
-<p><a href="{video_url}">Open the source video</a></p>
-<p class="meta">Source: {html.escape(transcript.source)} · Caption language: {html.escape(transcript.language)} · Mode: {html.escape(mode)}{html.escape(model_note)}</p>
-<p>{html.escape(source_note)}</p>
-</header>
-<main>{body}</main>
-</body>
-</html>
-"""
+    meta = (f"Source: {transcript.source} · Caption language: {transcript.language} · Mode: {mode}"
+            + (f" · Model: {model}" if model else ""))
+    return render_page(transcript.video_id, summary, meta, _source_note(visual_metadata), visual_metadata)

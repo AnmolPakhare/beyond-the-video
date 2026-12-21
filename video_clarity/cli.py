@@ -5,7 +5,7 @@ import math
 import sys
 from pathlib import Path
 
-from .core import (ClarityError, GeminiLLM, NvidiaLLM, OllamaLLM, OpenAILLM, Transcript, basic_summary, fetch_transcript,
+from .core import (ClarityError, GeminiLLM, format_usage, NvidiaLLM, OllamaLLM, OpenAILLM, Transcript, basic_summary, fetch_transcript,
                    llm_summary, load_transcript, save_summary, save_transcript, video_id)
 
 
@@ -28,8 +28,8 @@ def main(argv=None):
     parser.add_argument("--video-file", type=Path, help="Local video instead of a download (vision mode, one video ID/URL)")
     parser.add_argument("--extract-only", action="store_true", help="Save video frames without calling an LLM (vision mode)")
     parser.add_argument("--no-captions", action="store_true", help="Analyze frames without fetching captions (vision mode)")
-    parser.add_argument("--frame-interval", type=float, default=15, help="Desired seconds between frames (default: 15)")
-    parser.add_argument("--max-frames", type=int, default=40, help="Frame cap; samples span the whole video (2-200)")
+    parser.add_argument("--frame-interval", type=float, default=15, help="Average seconds per frame used to size the frame budget (default: 15)")
+    parser.add_argument("--max-frames", type=int, default=40, help="Frame cap; the most informative frames across the video are kept (2-200)")
     parser.add_argument("--max-download-mb", type=int, default=500, help="Maximum video download size in MiB")
     args = parser.parse_args(argv)
     if args.transcript and len(args.videos) != 1:
@@ -98,14 +98,15 @@ def main(argv=None):
                 saved = save_transcript(transcript, args.output)
                 print(f"Saved {len(transcript.segments)} caption segments: {saved}", file=sys.stderr)
             visual_metadata = None
+            llm = None
             if args.mode == "vision":
                 from .vision import analyze_video, load_existing_frames, prepare_frames
-                existing = load_existing_frames(identifier, args.output)
+                existing = load_existing_frames(identifier, args.output, args.frame_interval, args.max_frames)
                 if existing is not None:
                     manifest, manifest_path = existing
                     print(f"Reusing {len(manifest['frames'])} existing frames: {manifest_path}", file=sys.stderr)
                 else:
-                    print("Extracting video frames...", file=sys.stderr)
+                    print("Finding slides, diagrams, code and other visual changes (this can take a few minutes)...", file=sys.stderr)
                     manifest, manifest_path = prepare_frames(identifier, args.output, args.video_file,
                                                             args.frame_interval, args.max_frames, args.max_download_mb)
                     print(f"Saved {len(manifest['frames'])} frames: {manifest_path}", file=sys.stderr)
@@ -121,7 +122,10 @@ def main(argv=None):
             else:
                 summary = basic_summary(transcript)
             summary_path = save_summary(transcript, summary, args.mode, args.output,
-                                        args.model if args.mode in ("llm", "vision") else None, visual_metadata)
+                                        args.model if args.mode in ("llm", "vision") else None, visual_metadata,
+                                        getattr(llm, "usage", None))
+            if getattr(llm, "usage", None):
+                print(f"Token usage: {format_usage(llm.usage)}", file=sys.stderr)
             print(summary_path)
             print(summary_path.with_suffix(".html"))
         except (ClarityError, OSError) as exc:

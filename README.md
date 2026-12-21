@@ -2,7 +2,7 @@
 
 VideoClarity is a Python command-line tool that turns YouTube videos into learning notes. It can use spoken captions, or combine captions with actual video frames to capture diagrams, on-screen code, slide text, formulas, and demonstrations that speech alone can miss.
 
-Use it to review educational videos, revisit technical tutorials, or collect notes from several videos. LLM and vision modes explain concepts in everyday language and add clearly labeled teaching examples. Timestamp links and saved frames let you review the source evidence.
+Use it to review educational videos, revisit technical tutorials, or collect notes from several videos. LLM and vision modes explain concepts in everyday language and add clearly labeled background that the video leaves out. Timestamp links and saved frames let you review the source evidence.
 
 ## Summary modes
 
@@ -23,14 +23,14 @@ Vision mode can use a YouTube download or a local video file. Its `--extract-onl
 - Processes long transcripts in sections and combines notes without silently dropping the end of the video.
 - Saves captions before summarization and supports saved JSON input for repeatable, offline tests.
 - Handles multiple video links independently; one failure does not cancel the remaining videos.
-- **Vision mode:** samples real video frames across the timeline, asks a vision-capable LLM to describe diagrams and read visible code, and combines visual findings with available captions.
+- **Vision mode:** picks frames where the on-screen content changes, asks a vision-capable LLM to describe diagrams and read visible code, and combines visual findings with available captions, placing relevant snapshots inside the explanation.
 - Saves frame images, a timestamp manifest, and visual observations so you can inspect the evidence and any partial results.
 
 ## What content does it analyze?
 
 **Basic and LLM modes read transcripts. Vision mode also analyzes actual video frames.** It uses a model that accepts images to read visible text and code, describe diagram nodes and connections, and explain the information the visuals add.
 
-Vision mode samples still images; it does not continuously watch every frame or listen to audio. Brief visuals, animations, scrolling code, and small or blurry text may be missed. Increase the sample density for detailed tutorials. Model prompts require unreadable code/text to be marked instead of guessed, but important details should still be checked against the saved images.
+Vision mode works on any subject. It scans the whole video for changes on screen, keeps the most complete view of each slide, diagram or code screen, and lets the model decide which snapshots to show and where. It still analyzes still images and does not continuously watch every frame or listen to audio. Brief visuals, animations, scrolling code, and small or blurry text may be missed. Increase the sample density for detailed tutorials. Model prompts require unreadable code/text to be marked instead of guessed, but important details should still be checked against the saved images.
 
 When YouTube captions are unavailable, vision mode continues with visual evidence only and reports that limitation. There is no speech-to-text fallback. Private, restricted, or network-blocked video downloads may fail; you can supply a local copy using `--video-file`.
 
@@ -60,7 +60,7 @@ Provider requests use Python's built-in HTTP client. The project does not requir
 2. **Get the transcript.** Retrieve captions from YouTube or load a saved JSON transcript. Clean the text and validate its timestamps.
 3. **Save the source.** Write the transcript to disk before summarization so it can be reused if a later API request fails.
 4. **Create the notes.** Basic mode selects excerpts across the video. LLM mode summarizes transcript sections. Vision mode also extracts video frames, analyzes images in batches of four, and combines visual observations with spoken notes. Generated examples stay separately labeled.
-5. **Export the results.** Save Markdown, HTML, and JSON summaries, with timestamp links back to the video. HTML renders Mermaid diagrams and links to sampled frames.
+5. **Export the results.** Save Markdown, HTML, and JSON summaries, with timestamp links back to the video. HTML renders Mermaid diagrams and math, and shows snapshots inside the explanation.
 
 ## Project structure
 
@@ -68,6 +68,8 @@ Provider requests use Python's built-in HTTP client. The project does not requir
 video_clarity/
   cli.py                  Command-line options and batch processing
   core.py                 Caption retrieval, summarization, and exports
+  html_export.py          HTML page rendering and frame placement
+  scenes.py               Choosing frames by on-screen content
   vision.py               Video download, frame extraction, and visual analysis
   __main__.py             Entry point for python -m video_clarity
 tests/test_core.py        Automated tests
@@ -120,14 +122,14 @@ Set an API key and model for your provider. OpenAI remains the default; Gemini a
 video-clarity "https://www.youtube.com/watch?v=NuWRAiYnjxw" --mode vision --output results/vision
 ```
 
-This downloads the video, saves sampled frames, analyzes diagrams and visible code, and produces notes that distinguish spoken claims, visual evidence, and generated examples. Readable on-screen code is requested in fenced code blocks; it is never executed. The video download is temporary; extracted JPEGs remain in the output directory. On reruns, valid saved frames are reused so processing continues to analysis without downloading and extracting again.
+This downloads the video, saves sampled frames, analyzes diagrams and visible code, and produces notes that distinguish spoken claims, visual evidence, and generated examples. Readable on-screen code is requested in fenced code blocks; it is never executed. The video download is temporary; extracted JPEGs remain in the output directory. On reruns with the same frame settings, valid saved frames are reused so processing continues to analysis without downloading and extracting again.
 
 Additional files in vision mode:
 
 - `VIDEO_ID.frames.json`: sampled timestamps, timing source, frame paths, and any decode failures.
 - `VIDEO_ID.frames-*/frame-*.jpg`: the actual images supplied to the model. Each new extraction uses a new folder.
 - `VIDEO_ID.visual-notes.json`: observations from each image batch. Completed batches remain saved if a later API request fails.
-- `VIDEO_ID.summary.md`, `.summary.html`, and `.summary.json`: combined notes and visual-analysis metadata. Both document formats include links to the saved frames; Mermaid diagrams in HTML are rendered using Mermaid from jsDelivr.
+- `VIDEO_ID.summary.md`, `.summary.html`, and `.summary.json`: combined notes and visual-analysis metadata. Both formats show the snapshots the model chose inside the explanation. If it chose none, the HTML places frames beside the timestamps the notes cite. Unused frames are collected in a collapsed section. Keep the files next to the frame folder so the images load.
 
 ```sh
 # Inspect extracted frames first, without an API key or LLM charges
@@ -143,7 +145,7 @@ video-clarity NuWRAiYnjxw --mode vision --video-file lecture.mp4 --no-captions
 video-clarity NuWRAiYnjxw --mode vision --frame-interval 5 --max-frames 80 --max-calls 60
 ```
 
-By default, the tool targets one frame every 15 seconds, with a cap of 40 frames. If the cap is reached, samples are spread across the entire video rather than stopping early. `--max-frames` accepts 2–200. `--max-download-mb` defaults to 500 MiB. Local files should contain the same footage and timeline as the supplied YouTube ID so timestamp links remain useful.
+By default, the budget is one frame per 15 seconds of video, up to 40. Fewer are used when the screen changes less often. When there are more distinct views than the budget allows, those that stay on screen longest and show the most detail are preferred, spread across the video. Scanning decodes the whole video once. `--max-frames` accepts 2–200. `--max-download-mb` defaults to 500 MiB. Local files should contain the same footage and timeline as the supplied YouTube ID so timestamp links remain useful.
 
 Vision mode sends sampled images as well as notes/captions to the selected provider. Remote providers may charge for image analysis; Ollama runs on its configured server. `--max-calls` is shared across image analysis and text synthesis for each video. Download failures may require updating yt-dlp or installing a supported JavaScript runtime such as Node.js or Deno; a local MP4 with H.264 video is another supported input.
 
@@ -178,7 +180,7 @@ This runs basic mode without an LLM key. Results are written to `results/`:
 - `NuWRAiYnjxw.summary.html`: a styled page suitable for browser reading or printing.
 - `NuWRAiYnjxw.summary.json`: mode, model, source metadata, and Markdown content.
 
-LLM and vision modes request thorough, source-grounded notes rather than a brief synopsis, and include Mermaid diagrams only where a process or relationship benefits from one. The HTML document loads Mermaid from jsDelivr to render these diagrams; the rest of the page remains readable if that script is unavailable.
+LLM and vision modes request thorough, source-grounded notes rather than a brief synopsis, and include Mermaid diagrams only where a process or relationship benefits from one. The HTML document loads Mermaid (diagrams) and KaTeX (math) from jsDelivr when the notes use them; the page remains readable if those scripts are unavailable.
 
 Rerunning the same video into the same output directory replaces those files. Use a different `--output` directory to preserve a previous run.
 
@@ -236,7 +238,7 @@ export OPENAI_MODEL='YOUR_MODEL_ID'
 video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --mode llm
 ```
 
-The resulting notes contain an overview, main ideas, concepts explained, added examples, and takeaways. Prompts require the model to distinguish the speaker's claims from generated teaching examples. This is a prompting safeguard, not a factuality guarantee; verify important claims against the timestamped source.
+The structure of the notes follows the kind of video: steps for a tutorial, connected ideas for a lecture, and so on. The model may also add prerequisites, intuition, worked examples or corrections from its own knowledge, always in a separate **Beyond the video** box. Prompts require it to keep these apart from what the video said or showed. This is a prompting safeguard, not a factuality guarantee; verify important claims against the timestamped source.
 
 LLM mode sends caption text and intermediate notes to the selected provider. Remote APIs may incur charges; local Ollama usage depends on your machine. The default limit is 40 logical requests per video; each request may retry twice on rate limits or transient server errors. This is a request limit, not a currency budget. The tool does not read `.env` files automatically.
 

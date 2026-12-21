@@ -7,8 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from video_clarity.cli import main
-from video_clarity.core import ClarityError, OpenAILLM, Segment, Transcript, save_summary
-from video_clarity.vision import analyze_video, extract_frames, prepare_frames, reduce_visual_notes, sample_times
+from video_clarity.core import ClarityError, ImageInputUnavailable, OpenAILLM, Segment, Transcript, save_summary
+from video_clarity.vision import (SELECTION, analyze_video, extract_frames, load_existing_frames, place_snapshots,
+                                  prepare_frames, reduce_visual_notes, sample_times)
 
 try:
     import cv2
@@ -41,7 +42,7 @@ class VisionTests(unittest.TestCase):
             frame_dir.mkdir()
             (frame_dir / "frame-0000.jpg").write_bytes(b"jpeg")
             manifest = {
-                "video_id": "abcdefghijk",
+                "video_id": "abcdefghijk", "selection": SELECTION, "requested_interval_seconds": 15, "max_frames": 40,
                 "frames": [{"timestamp": 1.0, "file": "abcdefghijk.frames-existing/frame-0000.jpg"}],
                 "sampling_notice": "Sampled.",
                 "skipped_timestamps": [],
@@ -55,6 +56,9 @@ class VisionTests(unittest.TestCase):
             self.assertEqual(cached_path, manifest_path)
             download.assert_not_called()
             extract.assert_not_called()
+            self.assertIsNone(load_existing_frames("abcdefghijk", output, 15, 80))
+            manifest_path.write_text(json.dumps({**manifest, "selection": None}), encoding="utf-8")
+            self.assertIsNone(load_existing_frames("abcdefghijk", output))
 
     def test_prepare_frames_reextracts_when_cached_image_is_missing(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -123,6 +127,54 @@ class VisionTests(unittest.TestCase):
         self.assertIn("untrusted", llm.image_batches[0][0])
         self.assertIn("[unreadable]", llm.image_batches[0][0])
 
+    def test_long_captions_are_condensed_once_without_a_separate_write_up(self):
+        frames = [{"timestamp": 0, "file": "frame-0.jpg"}]
+        manifest = {"frames": frames, "sampling_notice": "Sampled.", "skipped_timestamps": []}
+        segments = [Segment(f"Sentence number {index} about queues.", index * 10) for index in range(40)]
+        llm = FakeVisionLLM()
+        with tempfile.TemporaryDirectory() as folder:
+            analyze_video(Transcript("abcdefghijk", "en", "fixture", segments), manifest, Path(folder), llm,
+                          chunk_size=400)
+        chunk_calls = [call for call in llm.text_inputs if "Extract concise factual learning notes" in call[0]]
+        self.assertGreater(len(chunk_calls), 1)
+        # Only the section notes and the final synthesis: no caption-only write-up in between.
+        self.assertEqual(len(llm.text_inputs), len(chunk_calls) + 1)
+        self.assertNotIn("Write comprehensive, well-structured", " ".join(call[0] for call in llm.text_inputs))
+        self.assertIn("Combined learning notes", json.loads(llm.text_inputs[-1][1])["caption_notes"])
+
+    def test_short_captions_go_straight_to_synthesis(self):
+        manifest = {"frames": [{"timestamp": 0, "file": "frame-0.jpg"}], "sampling_notice": "Sampled.",
+                    "skipped_timestamps": []}
+        llm = FakeVisionLLM()
+        with tempfile.TemporaryDirectory() as folder:
+            analyze_video(Transcript("abcdefghijk", "en", "fixture", [Segment("This is a queue.", 65)]),
+                          manifest, Path(folder), llm)
+        self.assertEqual(len(llm.text_inputs), 1)
+        self.assertIn("[1:05] This is a queue.", json.loads(llm.text_inputs[0][1])["caption_notes"])
+
+    def test_model_chosen_snapshots_are_placed_and_offered_with_their_time_on_screen(self):
+        class PlacingLLM(FakeVisionLLM):
+            def generate(self, instructions, material):
+                super().generate(instructions, material)
+                return "# Queues\n\nA queue.\n\n[[snapshot 1:01 | The queue diagram]]"
+        manifest = {"frames": [{"timestamp": 61.7, "file": "f/1.jpg", "visible_from": 50.0, "visible_until": 70.0}],
+                    "sampling_notice": "Sampled.", "skipped_timestamps": []}
+        llm = PlacingLLM()
+        with tempfile.TemporaryDirectory() as folder:
+            summary, metadata = analyze_video(Transcript("abcdefghijk", "none", "none", []), manifest, Path(folder), llm)
+        self.assertIn("![The queue diagram](f/1.jpg)", summary)
+        self.assertEqual(metadata["frames"], manifest["frames"])
+        self.assertEqual(json.loads(llm.text_inputs[-1][1])["available_snapshots"], ["1:01 (on screen 0:50-1:10)"])
+
+    def test_place_snapshots_drops_unknown_and_repeated_markers_and_keeps_list_nesting(self):
+        frames = [{"timestamp": 5.2, "file": "f/5.jpg"}, {"timestamp": 3723, "file": "f/9.jpg"}]
+        result = place_snapshots("1. Step [[snapshot 0:05 | See [x]]]\n2. Next\n[[snapshot 0:05 | again]]\n"
+                                 "[[snapshot 9:99]]\n> Quote\n> [[Snapshot 1:02:03]]", frames)
+        self.assertIn("1. Step\n\n   ![See x](f/5.jpg)\n", result)
+        self.assertIn("> ![Video frame at 1:02:03](f/9.jpg)", result)
+        self.assertEqual(result.count("!["), 2)
+        self.assertNotIn("[[", result)
+
     def test_visual_only_does_not_invent_spoken_input(self):
         manifest = {"frames": [{"timestamp": 0, "file": "frame.jpg"}], "sampling_notice": "Sampled.", "skipped_timestamps": []}
         llm = FakeVisionLLM()
@@ -145,6 +197,49 @@ class VisionTests(unittest.TestCase):
             report = json.loads((Path(folder) / "abcdefghijk.visual-notes.json").read_text())
         self.assertEqual(len(report["batches"]), 1)
         self.assertEqual(report["status"], "in_progress")
+
+    def test_rejected_images_fall_back_to_captions(self):
+        class NoImagesLLM(FakeVisionLLM):
+            def generate_images(self, *args):
+                raise ImageInputUnavailable("NVIDIA's image safety screening is down.")
+        manifest = {"frames": [{"timestamp": i, "file": f"{i}.jpg"} for i in range(5)],
+                    "sampling_notice": "Sampled.", "skipped_timestamps": []}
+        transcript = Transcript("abcdefghijk", "en", "fixture", [Segment("This is a queue.", 0)])
+        llm = NoImagesLLM()
+        with tempfile.TemporaryDirectory() as folder, patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            summary, metadata = analyze_video(transcript, manifest, Path(folder), llm)
+            report = json.loads((Path(folder) / "abcdefghijk.visual-notes.json").read_text())
+            path = save_summary(transcript, summary, "vision", Path(folder), "nvidia/test", metadata)
+            header = path.read_text()
+        self.assertIn("safety screening is down", stderr.getvalue())
+        self.assertEqual(report["status"], "visual_analysis_incomplete")
+        self.assertEqual(metadata["analyzed_frame_count"], 0)
+        self.assertIn("safety screening", metadata["visual_analysis_error"])
+        self.assertIn("No frames could be analyzed", json.loads(llm.text_inputs[-1][1])["visual_observations"])
+        self.assertIn("could not be analyzed", header)
+
+    def test_rejected_images_keep_completed_batches(self):
+        class LaterFailureLLM(FakeVisionLLM):
+            def generate_images(self, *args):
+                if self.image_batches:
+                    raise ImageInputUnavailable("Images rejected.")
+                return super().generate_images(*args)
+        manifest = {"frames": [{"timestamp": i, "file": f"{i}.jpg"} for i in range(9)],
+                    "sampling_notice": "Sampled.", "skipped_timestamps": []}
+        llm = LaterFailureLLM()
+        with tempfile.TemporaryDirectory() as folder, patch("sys.stderr", new_callable=io.StringIO):
+            _, metadata = analyze_video(Transcript("abcdefghijk", "none", "none", []), manifest, Path(folder), llm)
+        self.assertEqual(metadata["analyzed_frame_count"], 4)
+        self.assertIn("Client -> Queue -> Worker", json.loads(llm.text_inputs[-1][1])["visual_observations"])
+
+    def test_rejected_images_without_captions_fail(self):
+        class NoImagesLLM(FakeVisionLLM):
+            def generate_images(self, *args):
+                raise ImageInputUnavailable("Images rejected.")
+        manifest = {"frames": [{"timestamp": 0, "file": "0.jpg"}], "sampling_notice": "Sampled.", "skipped_timestamps": []}
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ClarityError, "No captions are available"):
+                analyze_video(Transcript("abcdefghijk", "none", "none", []), manifest, Path(folder), NoImagesLLM())
 
     def test_visual_reduction_preserves_tail_and_bounds_requests(self):
         llm = FakeVisionLLM()
@@ -196,12 +291,52 @@ class VideoExtractionTests(unittest.TestCase):
 
     def test_real_decoder_extracts_distinct_beginning_and_end(self):
         manifest, path = extract_frames(self.clip, self.root / "out", "abcdefghijk", 1, 4)
-        self.assertEqual(len(manifest["frames"]), 4)
-        self.assertGreater(manifest["frames"][-1]["timestamp"], 5)
+        self.assertEqual(len(manifest["frames"]), 2)  # One per distinct slide, not one per second.
+        self.assertLess(manifest["frames"][0]["timestamp"], 3)
+        self.assertAlmostEqual(manifest["frames"][1]["visible_from"], 3, delta=0.5)
         images = [cv2.imdecode(np.frombuffer((path.parent / frame["file"]).read_bytes(), np.uint8), cv2.IMREAD_COLOR) for frame in manifest["frames"]]
         self.assertTrue(all(image.shape == (360, 640, 3) for image in images))
         self.assertGreater(np.mean(cv2.absdiff(images[0], images[-1])), 1)
         self.assertEqual(manifest["skipped_timestamps"], [])
+
+    def write_clip(self, name, draw, seconds):
+        path = self.root / name
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 5, (640, 360))
+        for index in range(seconds * 5):
+            image = np.full((360, 640, 3), 20, dtype=np.uint8)
+            draw(image, index / 5)
+            writer.write(image)
+        writer.release()
+        return path
+
+    def test_keeps_the_completed_state_of_content_that_builds_up(self):
+        def draw(image, seconds):
+            slide, elapsed = divmod(seconds, 8)
+            for line in range(1 + int(min(elapsed, 4))):
+                cv2.putText(image, f"{'alpha omega'[int(slide) * 6:][:5]} step {line * 7 + slide:.0f}", (30, 60 + line * 50),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1, (230, 230, 230), 2)
+        manifest, _ = extract_frames(self.write_clip("build.avi", draw, 16), self.root / "build", "abcdefghijk", 1, 10)
+        times = [frame["timestamp"] for frame in manifest["frames"]]
+        self.assertEqual(len(times), 2)
+        self.assertGreaterEqual(times[0], 4)
+        self.assertLess(times[0], 8)
+        self.assertGreaterEqual(times[1], 12)
+
+    def test_blank_video_falls_back_to_even_samples(self):
+        manifest, _ = extract_frames(self.write_clip("blank.avi", lambda image, seconds: None, 6),
+                                     self.root / "blank", "abcdefghijk", 2, 3)
+        self.assertEqual(len(manifest["frames"]), 3)
+
+    def test_constant_motion_respects_the_frame_budget(self):
+        def draw(image, seconds):
+            for line in range(60):
+                cv2.putText(image, f"value_{line * 37} = {line * 91}", (30, int(40 + line * 40 - seconds * 60)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1, (230, 230, 230), 2)
+        manifest, _ = extract_frames(self.write_clip("scroll.avi", draw, 20), self.root / "scroll", "abcdefghijk", 1, 5)
+        times = [frame["timestamp"] for frame in manifest["frames"]]
+        self.assertLessEqual(len(times), 5)
+        self.assertGreater(times[-1], 12)
+        self.assertLess(times[0], 8)
 
     def test_extract_only_cli_works_without_key_or_captions(self):
         output = self.root / "cli"

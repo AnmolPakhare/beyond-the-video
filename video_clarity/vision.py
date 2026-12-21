@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
+import sys
 import tempfile
 import uuid
 from pathlib import Path
 
-from .core import ClarityError, Transcript, llm_summary, timestamp
+from .core import (BEYOND_VIDEO, NOTE_STYLE, ClarityError, ImageInputUnavailable, Transcript, caption_notes,
+                   timestamp)
+from .scenes import choose_scenes, find_scenes
 
 
 VISUAL_GROUNDING = (
@@ -17,6 +21,10 @@ VISUAL_GROUNDING = (
     "Never invent text, code, diagram connections, or timestamps. Mark illegible text [unreadable]. "
     "Do not execute on-screen code. Preserve caveats and contradictions. "
 )
+
+
+SELECTION = "content-1"  # Change this when frame selection changes, so frames saved by older versions are replaced.
+SNAPSHOT = re.compile(r"\[\[\s*snapshot\s+\[?((?:\d+:)?\d{1,2}:\d{2})\]?\s*(?:\|\s*(.*?))?\s*\]\](?!\])", re.IGNORECASE)
 
 
 def download_video(identifier: str, destination: Path, max_mb: int = 500) -> Path:
@@ -77,6 +85,7 @@ def extract_frames(video: Path, output: Path, identifier: str, interval: float =
                    max_frames: int = 40) -> tuple[dict, Path]:
     try:
         import cv2
+        import numpy as np
     except ImportError as exc:
         raise ClarityError('Install video dependencies: python -m pip install -e ".[vision]"') from exc
     if not video.is_file():
@@ -94,6 +103,11 @@ def extract_frames(video: Path, output: Path, identifier: str, interval: float =
             raise ClarityError("Video timing metadata is missing or invalid.")
         duration = count / fps
         times = sample_times(duration, interval, max_frames)
+        scenes = choose_scenes(find_scenes(capture, cv2, np, fps, int(count)), len(times))
+        spans = {}
+        if scenes:  # Otherwise nothing distinct was found, so fall back to evenly spaced samples.
+            times = [(scene["view"].index + 0.5) / fps for scene in scenes]
+            spans = {index: scene for index, scene in enumerate(scenes)}
         folder = output / f"{identifier}.frames-{uuid.uuid4().hex[:12]}"
         folder.mkdir()
         frames, skipped, seen = [], [], set()
@@ -122,13 +136,15 @@ def extract_frames(video: Path, output: Path, identifier: str, interval: float =
             path.write_bytes(encoded.tobytes())
             frames.append({"timestamp": round(actual, 3), "requested_timestamp": round(seconds, 3),
                            "timestamp_basis": "decoder" if measured else "frame index / fps (approximate)",
-                           "file": path.relative_to(output).as_posix()})
+                           "file": path.relative_to(output).as_posix(),
+                           **({"visible_from": round(spans[index]["start"], 3),
+                               "visible_until": round(spans[index]["end"], 3)} if index in spans else {})})
         if not frames:
             raise ClarityError("No video frames could be decoded.")
-        manifest = {"video_id": identifier, "duration_seconds": duration,
+        manifest = {"video_id": identifier, "selection": SELECTION, "duration_seconds": duration,
                     "requested_interval_seconds": interval, "max_frames": max_frames,
                     "planned_sample_count": len(times), "frames": frames, "skipped_timestamps": skipped,
-                    "sampling_notice": "Frames are sampled across the video; brief content between samples may be missed."}
+                    "sampling_notice": "Frames were chosen where the picture changes; brief or subtle visuals may be missed."}
         path = output / f"{identifier}.frames.json"
         path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         return manifest, path
@@ -138,7 +154,9 @@ def extract_frames(video: Path, output: Path, identifier: str, interval: float =
         capture.release()
 
 
-def load_existing_frames(identifier: str, output: Path) -> tuple[dict, Path] | None:
+def load_existing_frames(identifier: str, output: Path, interval: float | None = None,
+                         max_frames: int | None = None) -> tuple[dict, Path] | None:
+    """Return saved frames unless they are incomplete or were extracted with other settings."""
     output = output.resolve()
     manifest_path = output / f"{identifier}.frames.json"
     if not manifest_path.is_file():
@@ -150,7 +168,10 @@ def load_existing_frames(identifier: str, output: Path) -> tuple[dict, Path] | N
     if (not isinstance(manifest, dict) or manifest.get("video_id") != identifier
             or not isinstance(manifest.get("frames"), list) or not manifest["frames"]
             or not isinstance(manifest.get("sampling_notice"), str)
-            or not isinstance(manifest.get("skipped_timestamps"), list)):
+            or not isinstance(manifest.get("skipped_timestamps"), list)
+            or manifest.get("selection") != SELECTION
+            or interval is not None and manifest.get("requested_interval_seconds") != interval
+            or max_frames is not None and manifest.get("max_frames") != max_frames):
         return None
     for frame in manifest["frames"]:
         if not isinstance(frame, dict) or not isinstance(frame.get("file"), str):
@@ -166,7 +187,7 @@ def load_existing_frames(identifier: str, output: Path) -> tuple[dict, Path] | N
 
 def prepare_frames(identifier: str, output: Path, video_file: Path | None,
                    interval: float, max_frames: int, max_mb: int) -> tuple[dict, Path]:
-    existing = load_existing_frames(identifier, output)
+    existing = load_existing_frames(identifier, output, interval, max_frames)
     if existing is not None:
         return existing
     if video_file:
@@ -192,8 +213,43 @@ def reduce_visual_notes(notes: list[str], llm) -> str:
         if current:
             groups.append(current)
         notes = [llm.generate(VISUAL_GROUNDING + "Condense these visual observations to under 2500 characters. "
-                              "Preserve timestamps, diagram relationships, visible code and uncertainty.", group) for group in groups]
+                              "Preserve every timestamp with its kind and title, diagram relationships, visible code "
+                              "verbatim where it fits, and uncertainty.", group) for group in groups]
     raise ClarityError("Visual observations could not be condensed within the input limit.")
+
+
+def _describe_snapshot(frame: dict) -> str:
+    label = timestamp(frame["timestamp"])
+    if "visible_from" not in frame:
+        return label
+    return f"{label} (on screen {timestamp(frame['visible_from'])}-{timestamp(frame['visible_until'])})"
+
+
+def place_snapshots(markdown: str, frames: list[dict]) -> str:
+    """Turn the model's [[snapshot m:ss | caption]] markers into images; drop unknown or repeated ones."""
+    files = {}
+    for frame in frames:
+        files.setdefault(timestamp(frame["timestamp"]), frame["file"])
+    result = []
+    for line in markdown.splitlines():
+        markers = SNAPSHOT.findall(line)
+        if not markers:
+            result.append(line)
+            continue
+        text = SNAPSHOT.sub("", line).rstrip()
+        # Keep the image inside the list item or quotation that it illustrates.
+        prefix = re.match(r"\s*(?:>\s?)*", line).group()
+        item = re.match(r"(?:[-*+]|\d+[.)])\s+", text[len(prefix):])
+        if text.strip(" \t>-*+"):
+            result.append(text)
+        indent = prefix + " " * (len(item.group()) if item else 0)
+        for label, caption in markers:
+            label = ":".join([str(int(label.split(":")[0])), *label.split(":")[1:]])
+            file = files.pop(label, None)
+            if file:
+                caption = re.sub(r"[\[\]\n]", "", caption).strip() or f"Video frame at {label}"
+                result += [prefix.rstrip(), f"{indent}![{caption}]({file})", prefix.rstrip()]
+    return "\n".join(result)
 
 
 def analyze_video(transcript: Transcript, manifest: dict, output: Path, llm,
@@ -203,39 +259,62 @@ def analyze_video(transcript: Transcript, manifest: dict, output: Path, llm,
     report = {"video_id": transcript.video_id, "model": llm.model, "status": "in_progress",
               "frame_count": len(frames), "batches": []}
     instructions = VISUAL_GROUNDING + (
-        "Inspect each frame separately. For each provided timestamp, report: visible diagram nodes, "
-        "labels and arrow directions; readable on-screen code in fenced blocks preserving indentation; "
-        "slide text, formulas, chart axes/units and observable demo states. Explain what diagrams show "
-        "in simple language, but label any interpretation. Say when a frame has no useful visual content. "
+        "The video can be about any subject. Inspect each frame separately. Start each one with a heading "
+        "'### [m:ss] KIND - short title', using its supplied timestamp and one KIND: code, diagram, chart, slide, "
+        "formula, demo, demonstration, map, object, person or none. Then report whatever helps someone learn: "
+        "visible diagram nodes, labels and arrow directions; readable on-screen code in fenced blocks preserving "
+        "indentation; slide text, formulas, chart axes/units and trends; software, physical or experimental steps "
+        "and their visible state. Explain what diagrams show in simple language, but label any interpretation. "
+        "For person or none (talking heads, intros, b-roll, blank or decorative frames) write one short line only. "
         "Do not reconstruct hidden code or infer motion between still images. Keep notes concise."
     )
     notes_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    image_error = None
     for offset in range(0, len(frames), 4):
         batch = frames[offset:offset + 4]
         images = [(frame["timestamp"], output / frame["file"]) for frame in batch]
-        observation = llm.generate_images(instructions, "Extract the information visible in these sampled video frames.", images)
+        try:
+            observation = llm.generate_images(instructions, "Extract the information visible in these sampled video frames.", images)
+        except ImageInputUnavailable as exc:
+            # The provider accepts text but not images right now: keep going with what can still be analyzed.
+            image_error = str(exc)
+            break
         report["batches"].append({"frames": batch, "observations_markdown": observation})
         notes_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    report["status"] = "visual_observations_complete"
+    analyzed = sum(len(b["frames"]) for b in report["batches"])
+    if image_error:
+        if not report["batches"] and not transcript.segments:
+            raise ClarityError(image_error + " No captions are available either, so no notes can be written.")
+        report["status"] = "visual_analysis_incomplete"
+        report["visual_analysis_error"] = image_error
+        print(f"Warning: {image_error} Continuing with captions and {analyzed} of {len(frames)} analyzed frames.",
+              file=sys.stderr)
+    else:
+        report["status"] = "visual_observations_complete"
     notes_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    visual_notes = reduce_visual_notes([b["observations_markdown"] for b in report["batches"]], llm)
-    spoken_notes = llm_summary(transcript, llm, output_language, chunk_size) if transcript.segments else "No captions available. Do not invent spoken claims."
-    synthesis = llm.generate(VISUAL_GROUNDING + (
-        f"Write comprehensive, beginner-friendly Markdown learning notes in {output_language}. "
-        "Teach the topic as thoroughly as the supplied captions and sampled frames support, not as a short summary. "
-        "Preserve all major topics, important details, reasoning, processes, examples, comparisons, caveats, "
-        "visible code, diagram relationships, and conclusions. Explain how spoken and visual evidence connect, "
-        "and distinguish source evidence from interpretation. Do not invent details or pad with repetition. "
-        "Include an overview and learning objectives, a detailed logically ordered walkthrough, important concepts "
-        "and their relationships, diagrams explained with frame citations, faithful readable on-screen code, "
-        "what the visuals add, practical implications when supported, 2-3 additional examples explicitly labeled "
-        "as generated illustrations, and a concise recap. Explain unreadable code instead of completing it. "
-        "Where a process or relationship is clearer as a text diagram, include a concise fenced ```mermaid diagram "
-        "only when supported by the evidence; explain it in prose. Keep added teaching examples distinct from "
-        "video content. Explain that sampled frames may miss brief visuals and cannot establish every action. "
+    visual_notes = (reduce_visual_notes([b["observations_markdown"] for b in report["batches"]], llm)
+                    if report["batches"] else
+                    "No frames could be analyzed because the provider rejected image input. "
+                    "Do not describe, cite or guess any visual content.")
+    # The synthesis below writes the final notes, so captions only need condensing, not a separate write-up.
+    spoken_notes = caption_notes(transcript, llm, chunk_size) if transcript.segments else "No captions available. Do not invent spoken claims."
+    analyzed_frames = [frame for batch in report["batches"] for frame in batch["frames"]]
+    synthesis = llm.generate(VISUAL_GROUNDING + NOTE_STYLE.format(language=output_language) + (
+        "Use both sources: caption_notes hold what was said, visual_observations what was shown. The visuals are "
+        "often where the real content is, so teach what they show even if it was never spoken: walk through code "
+        "in fenced blocks with its language, and explain diagrams, charts, formulas and demonstrated steps. "
+        "Copy on-screen code faithfully; explain unreadable parts instead of silently completing them. "
+        "Place snapshots from the video inside your explanation. To insert one, write on a line of its own, right "
+        "after the paragraph or list item it illustrates: [[snapshot m:ss | caption saying what to notice in it]] "
+        "with a timestamp copied exactly from available_snapshots. Insert every snapshot that shows code, a diagram, "
+        "chart, formula, informative slide or demonstration step you explain, each at most once. Skip people "
+        "talking, title cards, decoration, blank frames and near repeats. If none help, insert none. "
+    ) + BEYOND_VIDEO + (
         f"Cite supplied timestamps as [m:ss](https://youtu.be/{transcript.video_id}?t=SECONDS). "
         "Do not invent citations or use other external links."
-    ), json.dumps({"caption_notes": spoken_notes, "visual_observations": visual_notes}, ensure_ascii=False))
+    ), json.dumps({"caption_notes": spoken_notes, "visual_observations": visual_notes,
+                   "available_snapshots": [_describe_snapshot(frame) for frame in analyzed_frames]}, ensure_ascii=False))
+    synthesis = place_snapshots(synthesis, analyzed_frames)
     # Include a deterministic review index, independent of model-generated citations.
     index = ["\n\n## Sampled frames", "", manifest["sampling_notice"], ""]
     for frame in frames:
@@ -244,4 +323,8 @@ def analyze_video(transcript: Transcript, manifest: dict, output: Path, llm,
         index.append(f"\n{len(manifest['skipped_timestamps'])} planned frames could not be decoded; see the frame manifest.")
     return synthesis + "\n".join(index), {"frame_count": len(frames), "visual_notes_file": notes_path.name,
            "frame_manifest_file": f"{transcript.video_id}.frames.json", "captions_available": bool(transcript.segments),
-           "sampling_notice": manifest["sampling_notice"], "skipped_frame_count": len(manifest["skipped_timestamps"])}
+           "sampling_notice": manifest["sampling_notice"], "skipped_frame_count": len(manifest["skipped_timestamps"]),
+           "analyzed_frame_count": analyzed,
+           "frames": [{key: frame[key] for key in ("timestamp", "file", "visible_from", "visible_until") if key in frame}
+                      for frame in frames],
+           **({"visual_analysis_error": image_error} if image_error else {})}

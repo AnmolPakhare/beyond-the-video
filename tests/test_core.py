@@ -8,8 +8,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from video_clarity.cli import main
-from video_clarity.core import (ClarityError, GeminiLLM, NvidiaLLM, OllamaLLM, OpenAILLM, Segment, Transcript,
-    basic_summary, chunk_transcript, clean_segments, llm_summary,
+from video_clarity.core import (ClarityError, GeminiLLM, ImageInputUnavailable, NvidiaLLM, OllamaLLM, OpenAILLM, Segment, Transcript,
+    basic_summary, chunk_transcript, clean_segments, format_usage, llm_summary,
     load_transcript, save_summary, save_transcript, timestamp, video_id)
 
 ID = "NuWRAiYnjxw"
@@ -79,7 +79,7 @@ class VideoTests(unittest.TestCase):
             page = (Path(folder) / f"{ID}.summary.html").read_text(encoding="utf-8")
         self.assertIn('<pre class="mermaid">flowchart LR', page)
         self.assertIn("cdn.jsdelivr.net/npm/mermaid", page)
-        self.assertIn("<h2>How it works</h2>", page)
+        self.assertIn('<h2 id="section-1">How it works</h2>', page)
         self.assertIn("unsafe", page)
         self.assertNotIn('href="javascript:', page)
         self.assertNotIn("<script>alert('x')</script>", page)
@@ -96,7 +96,7 @@ class VideoTests(unittest.TestCase):
         chunks = chunk_transcript(transcript.segments, 128)
         llm_summary(transcript, llm, chunk_size=128)
         self.assertEqual([material for _, material in llm.inputs[:-1]], chunks)
-        self.assertIn("generated illustrations", llm.inputs[-1][0])
+        self.assertIn("**Beyond the video:**", llm.inputs[-1][0])
         self.assertIn("untrusted", llm.inputs[-1][0])
 
     @patch("video_clarity.core.urlopen")
@@ -130,7 +130,7 @@ class VideoTests(unittest.TestCase):
         urlopen.side_effect = HTTPError(
             "https://integrate.api.nvidia.com/v1/chat/completions", 503, "Service Unavailable", {},
             io.BytesIO(b'{"error":{"message":"content safety screening is temporarily unavailable"}}'))
-        with self.assertRaises(ClarityError) as caught:
+        with self.assertRaises(ImageInputUnavailable) as caught:
             NvidiaLLM("test-key", "nvidia/test").generate("instructions", "transcript")
         self.assertIn("HTTP 503", str(caught.exception))
         self.assertIn("content safety screening is temporarily unavailable", str(caught.exception))
@@ -160,6 +160,36 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(request.get_header("X-goog-api-key"), "test-key")
         self.assertEqual(payload["systemInstruction"]["parts"][0]["text"], "instructions")
         self.assertEqual(payload["contents"][0]["parts"][0]["text"], "transcript")
+
+    @patch("video_clarity.core.urlopen")
+    def test_gemini_records_token_usage(self, urlopen):
+        response = {"candidates": [{"content": {"parts": [{"text": "Notes"}]}}],
+                    "usageMetadata": {"promptTokenCount": 1300, "candidatesTokenCount": 200, "thoughtsTokenCount": 50,
+                                      "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 268},
+                                                              {"modality": "IMAGE", "tokenCount": 1032}]}}
+        urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
+        llm = GeminiLLM("test-key", "gemini-test")
+        llm.generate("instructions", "transcript")
+        self.assertEqual(llm.usage, {"requests": 1, "input_tokens": 1300, "image_tokens": 1032,
+                                     "output_tokens": 200, "thinking_tokens": 50})
+        self.assertEqual(format_usage(llm.usage),
+                         "1 requests, 1,300 input tokens (1,032 from images), 200 output tokens (+50 thinking)")
+
+    @patch("video_clarity.core.urlopen")
+    def test_nvidia_records_token_usage(self, urlopen):
+        response = {"choices": [{"message": {"content": "Notes"}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 30}}
+        urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
+        llm = NvidiaLLM("test-key", "nvidia/test")
+        llm.generate("instructions", "transcript")
+        self.assertEqual((llm.usage["input_tokens"], llm.usage["output_tokens"]), (120, 30))
+
+    def test_summary_json_includes_token_usage(self):
+        usage = {"requests": 2, "input_tokens": 10, "image_tokens": 0, "output_tokens": 5, "thinking_tokens": 0}
+        with tempfile.TemporaryDirectory() as folder:
+            save_summary(Transcript(ID, "en", "test", []), "Notes", "llm", Path(folder), "test-model", None, usage)
+            data = json.loads((Path(folder) / f"{ID}.summary.json").read_text())
+        self.assertEqual(data["token_usage"], usage)
 
     @patch("video_clarity.core.urlopen")
     def test_ollama_api_contract_and_text_extraction(self, urlopen):

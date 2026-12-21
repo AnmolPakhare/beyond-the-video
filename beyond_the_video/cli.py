@@ -23,6 +23,8 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, default=Path("results"))
     parser.add_argument("--chunk-size", type=int, default=12000)
     parser.add_argument("--max-calls", type=int, default=40, help="Maximum logical LLM calls per video (each may retry twice)")
+    parser.add_argument("--single-call", action="store_true",
+                        help="Send the captions and all frames in one request (llm/vision mode, Gemini only)")
     parser.add_argument("--ollama-context", type=int, default=12288,
                         help="Ollama context window in tokens (default: 12288; larger values use more memory)")
     parser.add_argument("--video-file", type=Path, help="Local video instead of a download (vision mode, one video ID/URL)")
@@ -38,6 +40,8 @@ def main(argv=None):
         parser.error("--video-file requires exactly one video ID/URL for source links")
     if (args.video_file or args.extract_only or args.no_captions) and args.mode != "vision":
         parser.error("--video-file, --extract-only, and --no-captions require --mode vision")
+    if args.single_call and (args.mode not in ("llm", "vision") or args.provider != "gemini" or args.extract_only):
+        parser.error("--single-call requires --provider gemini with --mode llm or vision, without --extract-only")
     if args.transcript and args.no_captions:
         parser.error("--transcript and --no-captions cannot be combined")
     if not math.isfinite(args.frame_interval) or args.frame_interval <= 0:
@@ -74,6 +78,8 @@ def main(argv=None):
         if args.provider == "nvidia":
             return NvidiaLLM(api_key, args.model, args.max_calls,
                              os.environ.get("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1")
+        if args.single_call:  # All thinking and notes share one response, so allow a longer one.
+            return GeminiLLM(api_key, args.model, args.max_calls, max_output_tokens=48000)
         llm_class = OpenAILLM if args.provider == "openai" else GeminiLLM
         return llm_class(api_key, args.model, args.max_calls)
 
@@ -100,7 +106,7 @@ def main(argv=None):
             visual_metadata = None
             llm = None
             if args.mode == "vision":
-                from .vision import analyze_video, load_existing_frames, prepare_frames
+                from .vision import analyze_video, analyze_video_single_call, load_existing_frames, prepare_frames
                 existing = load_existing_frames(identifier, args.output, args.frame_interval, args.max_frames)
                 if existing is not None:
                     manifest, manifest_path = existing
@@ -114,11 +120,16 @@ def main(argv=None):
                     print(f"{manifest_path} (extraction only; no visual interpretation or summary generated)")
                     continue
                 llm = create_llm()
-                summary, visual_metadata = analyze_video(transcript, manifest, args.output, llm,
-                                                        args.output_language, args.chunk_size)
+                if args.single_call:
+                    summary, visual_metadata = analyze_video_single_call(transcript, manifest, args.output, llm,
+                                                                         args.output_language)
+                else:
+                    summary, visual_metadata = analyze_video(transcript, manifest, args.output, llm,
+                                                            args.output_language, args.chunk_size)
             elif args.mode == "llm":
                 llm = create_llm()
-                summary = llm_summary(transcript, llm, args.output_language, args.chunk_size)
+                summary = llm_summary(transcript, llm, args.output_language,
+                                      sys.maxsize if args.single_call else args.chunk_size)
             else:
                 summary = basic_summary(transcript)
             summary_path = save_summary(transcript, summary, args.mode, args.output,

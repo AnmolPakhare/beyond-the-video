@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 from .core import (BEYOND_VIDEO, NOTE_STYLE, ClarityError, ImageInputUnavailable, Transcript, caption_notes,
-                   timestamp)
+                   chunk_transcript, timestamp)
 from .scenes import choose_scenes, find_scenes
 
 
@@ -23,6 +23,7 @@ VISUAL_GROUNDING = (
 )
 
 
+MAX_SINGLE_CALL_BYTES = 19 * 1024 * 1024  # Gemini accepts about 20 MB per request, including encoded images.
 SELECTION = "content-1"  # Change this when frame selection changes, so frames saved by older versions are replaced.
 SNAPSHOT = re.compile(r"\[\[\s*snapshot\s+\[?((?:\d+:)?\d{1,2}:\d{2})\]?\s*(?:\|\s*(.*?))?\s*\]\](?!\])", re.IGNORECASE)
 
@@ -252,6 +253,66 @@ def place_snapshots(markdown: str, frames: list[dict]) -> str:
     return "\n".join(result)
 
 
+def _synthesis_instructions(identifier: str, output_language: str, sources: str) -> str:
+    return VISUAL_GROUNDING + NOTE_STYLE.format(language=output_language) + sources + (
+        "The visuals are "
+        "often where the real content is, so teach what they show even if it was never spoken: walk through code "
+        "in fenced blocks with its language, and explain diagrams, charts, formulas and demonstrated steps. "
+        "Copy on-screen code faithfully; explain unreadable parts instead of silently completing them. "
+        "Place snapshots from the video inside your explanation. To insert one, write on a line of its own, right "
+        "after the paragraph or list item it illustrates: [[snapshot m:ss | caption saying what to notice in it]] "
+        "with a timestamp copied exactly from available_snapshots. Insert every snapshot that shows code, a diagram, "
+        "chart, formula, informative slide or demonstration step you explain, each at most once. Skip people "
+        "talking, title cards, decoration, blank frames and near repeats. If none help, insert none. "
+    ) + BEYOND_VIDEO + (
+        f"Cite supplied timestamps as [m:ss](https://youtu.be/{identifier}?t=SECONDS). "
+        "Do not invent citations or use other external links."
+    )
+
+
+def _finish_notes(synthesis: str, transcript: Transcript, manifest: dict, analyzed_frames: list[dict],
+                  extra: dict) -> tuple[str, dict]:
+    """Place the chosen snapshots, then add the frame index and metadata."""
+    frames = manifest["frames"]
+    synthesis = place_snapshots(synthesis, analyzed_frames)
+    # Include a deterministic review index, independent of model-generated citations.
+    index = ["\n\n## Sampled frames", "", manifest["sampling_notice"], ""]
+    for frame in frames:
+        index.append(f"- [{timestamp(frame['timestamp'])}](https://youtu.be/{transcript.video_id}?t={int(frame['timestamp'])}) — [View frame]({frame['file']})")
+    if manifest["skipped_timestamps"]:
+        index.append(f"\n{len(manifest['skipped_timestamps'])} planned frames could not be decoded; see the frame manifest.")
+    return synthesis + "\n".join(index), {"frame_count": len(frames),
+           "frame_manifest_file": f"{transcript.video_id}.frames.json", "captions_available": bool(transcript.segments),
+           "sampling_notice": manifest["sampling_notice"], "skipped_frame_count": len(manifest["skipped_timestamps"]),
+           "analyzed_frame_count": len(analyzed_frames),
+           "frames": [{key: frame[key] for key in ("timestamp", "file", "visible_from", "visible_until") if key in frame}
+                      for frame in frames],
+           **extra}
+
+
+def analyze_video_single_call(transcript: Transcript, manifest: dict, output: Path, llm,
+                              output_language: str = "English") -> tuple[str, dict]:
+    """Send the full captions and every frame in one request, for models with a large input limit."""
+    frames = manifest["frames"]
+    captions = (chunk_transcript(transcript.segments, sys.maxsize)[0] if transcript.segments
+                else "No captions available. Do not invent spoken claims.")
+    material = json.dumps({"captions": captions,
+                           "available_snapshots": [_describe_snapshot(frame) for frame in frames]}, ensure_ascii=False)
+    images = [(frame["timestamp"], output / frame["file"]) for frame in frames]
+    size = len(material.encode("utf-8")) + sum(4 * math.ceil(path.stat().st_size / 3) for _, path in images)
+    if size > MAX_SINGLE_CALL_BYTES:
+        raise ClarityError(f"{len(frames)} frames and the captions are too large for one request "
+                           f"({size / 1024 / 1024:.0f} MB). Lower --max-frames or omit --single-call.")
+    sources = (
+        "Use both sources: captions hold what was said, the attached video frames what was shown. Each frame follows "
+        "its timestamp. Inspect every frame closely before writing, including small labels, numbers, arrows, colors "
+        "and marks such as crosses or highlights, and connect it to what is said around that time. "
+    )
+    synthesis = llm.generate_images(_synthesis_instructions(transcript.video_id, output_language, sources),
+                                    material, images)
+    return _finish_notes(synthesis, transcript, manifest, frames, {"single_call": True})
+
+
 def analyze_video(transcript: Transcript, manifest: dict, output: Path, llm,
                   output_language: str = "English", chunk_size: int = 12000) -> tuple[str, dict]:
     frames = manifest["frames"]
@@ -299,32 +360,9 @@ def analyze_video(transcript: Transcript, manifest: dict, output: Path, llm,
     # The synthesis below writes the final notes, so captions only need condensing, not a separate write-up.
     spoken_notes = caption_notes(transcript, llm, chunk_size) if transcript.segments else "No captions available. Do not invent spoken claims."
     analyzed_frames = [frame for batch in report["batches"] for frame in batch["frames"]]
-    synthesis = llm.generate(VISUAL_GROUNDING + NOTE_STYLE.format(language=output_language) + (
-        "Use both sources: caption_notes hold what was said, visual_observations what was shown. The visuals are "
-        "often where the real content is, so teach what they show even if it was never spoken: walk through code "
-        "in fenced blocks with its language, and explain diagrams, charts, formulas and demonstrated steps. "
-        "Copy on-screen code faithfully; explain unreadable parts instead of silently completing them. "
-        "Place snapshots from the video inside your explanation. To insert one, write on a line of its own, right "
-        "after the paragraph or list item it illustrates: [[snapshot m:ss | caption saying what to notice in it]] "
-        "with a timestamp copied exactly from available_snapshots. Insert every snapshot that shows code, a diagram, "
-        "chart, formula, informative slide or demonstration step you explain, each at most once. Skip people "
-        "talking, title cards, decoration, blank frames and near repeats. If none help, insert none. "
-    ) + BEYOND_VIDEO + (
-        f"Cite supplied timestamps as [m:ss](https://youtu.be/{transcript.video_id}?t=SECONDS). "
-        "Do not invent citations or use other external links."
-    ), json.dumps({"caption_notes": spoken_notes, "visual_observations": visual_notes,
+    sources = "Use both sources: caption_notes hold what was said, visual_observations what was shown. "
+    synthesis = llm.generate(_synthesis_instructions(transcript.video_id, output_language, sources),
+                             json.dumps({"caption_notes": spoken_notes, "visual_observations": visual_notes,
                    "available_snapshots": [_describe_snapshot(frame) for frame in analyzed_frames]}, ensure_ascii=False))
-    synthesis = place_snapshots(synthesis, analyzed_frames)
-    # Include a deterministic review index, independent of model-generated citations.
-    index = ["\n\n## Sampled frames", "", manifest["sampling_notice"], ""]
-    for frame in frames:
-        index.append(f"- [{timestamp(frame['timestamp'])}](https://youtu.be/{transcript.video_id}?t={int(frame['timestamp'])}) — [View frame]({frame['file']})")
-    if manifest["skipped_timestamps"]:
-        index.append(f"\n{len(manifest['skipped_timestamps'])} planned frames could not be decoded; see the frame manifest.")
-    return synthesis + "\n".join(index), {"frame_count": len(frames), "visual_notes_file": notes_path.name,
-           "frame_manifest_file": f"{transcript.video_id}.frames.json", "captions_available": bool(transcript.segments),
-           "sampling_notice": manifest["sampling_notice"], "skipped_frame_count": len(manifest["skipped_timestamps"]),
-           "analyzed_frame_count": analyzed,
-           "frames": [{key: frame[key] for key in ("timestamp", "file", "visible_from", "visible_until") if key in frame}
-                      for frame in frames],
-           **({"visual_analysis_error": image_error} if image_error else {})}
+    return _finish_notes(synthesis, transcript, manifest, analyzed_frames, {
+        "visual_notes_file": notes_path.name, **({"visual_analysis_error": image_error} if image_error else {})})

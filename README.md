@@ -219,6 +219,14 @@ For Gemini vision mode, use a model that your key exposes through `generateConte
 beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini --model gemini-2.5-flash --mode vision --output results\gemini-vision
 ```
 
+Add `--single-call` to send the full captions and all frames in one Gemini request instead of about 15 smaller ones:
+
+```powershell
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini --model gemini-2.5-flash --mode vision --single-call --output results\gemini-single
+```
+
+This uses fewer requests and skips the intermediate notes, so no `.visual-notes.json` is written. Each frame is still sent once, so image tokens stay about the same. With many frames in one request, the model may overlook small details, and a failed request leaves no partial notes. Requests over about 19 MB are refused before sending; lower `--max-frames` if that happens. The option also works with `--mode llm`, but only with the Gemini provider.
+
 If a Gemma model returns HTTP 404, it is not available for that API key or endpoint. List the models available to your key before selecting one:
 
 ```powershell

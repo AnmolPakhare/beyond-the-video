@@ -368,13 +368,14 @@ def _nvidia_error_message(exc: HTTPError) -> str:
 
 
 class GeminiLLM:
-    def __init__(self, api_key: str, model: str, max_calls: int = 40):
+    def __init__(self, api_key: str, model: str, max_calls: int = 40, max_output_tokens: int = 16000):
         if not api_key or not model:
             raise ClarityError("Gemini mode requires GEMINI_API_KEY and --model (or GEMINI_MODEL).")
         if max_calls < 1:
             raise ClarityError("--max-calls must be positive.")
         self.api_key, self.model = api_key, model
         self.max_calls, self.calls = max_calls, 0
+        self.max_output_tokens = max_output_tokens  # Gemini counts its thinking towards this limit.
         self.usage = new_usage()
 
     def generate(self, instructions: str, material: str) -> str:
@@ -395,14 +396,14 @@ class GeminiLLM:
         payload = json.dumps({
             "systemInstruction": {"parts": [{"text": instructions}]},
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"maxOutputTokens": 16000},
+            "generationConfig": {"maxOutputTokens": self.max_output_tokens},
         }).encode()
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         request = Request(url, data=payload,
                           headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"})
         for attempt in range(3):
             try:
-                with urlopen(request, timeout=300) as response:
+                with urlopen(request, timeout=600) as response:
                     data = json.load(response)
                 break
             except HTTPError as exc:

@@ -305,6 +305,23 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(code, 0)
             ollama.assert_called_once_with("llama-test", 40, "http://localhost:11434", 12288)
 
+    def test_single_call_llm_mode_sends_long_captions_in_one_request(self):
+        response = {"candidates": [{"content": {"parts": [{"text": "Gemini notes"}]}}]}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "input.json"
+            path.write_text(json.dumps([{"text": f"Sentence {i} about queues.", "start": i} for i in range(900)]))
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                    patch("beyond_the_video.core.urlopen") as urlopen, \
+                    patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+                urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
+                code = main([ID, "--transcript", str(path), "--output", folder, "--provider", "gemini",
+                             "--model", "gemini-test", "--mode", "llm", "--single-call"])
+        self.assertEqual(code, 0)
+        self.assertEqual(urlopen.call_count, 1)
+        sent = json.loads(urlopen.call_args.args[0].data)["contents"][0]["parts"][0]["text"]
+        self.assertIn("Sentence 0 ", sent)
+        self.assertIn("Sentence 899 ", sent)
+
     def test_nvidia_cli_defaults_to_nemotron_model(self):
         class FakeLLM:
             model = "nvidia/nemotron-3.5-super-vl-120b-a12b"

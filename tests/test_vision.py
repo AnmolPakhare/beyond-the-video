@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from beyond_the_video.cli import main
 from beyond_the_video.core import ClarityError, ImageInputUnavailable, OpenAILLM, Segment, Transcript, save_summary
-from beyond_the_video.vision import (SELECTION, analyze_video, extract_frames, load_existing_frames, place_snapshots,
+from beyond_the_video.vision import (SELECTION, analyze_video, analyze_video_single_call, extract_frames, load_existing_frames, place_snapshots,
                                   prepare_frames, reduce_visual_notes, sample_times)
 
 try:
@@ -241,6 +241,48 @@ class VisionTests(unittest.TestCase):
             with self.assertRaisesRegex(ClarityError, "No captions are available"):
                 analyze_video(Transcript("abcdefghijk", "none", "none", []), manifest, Path(folder), NoImagesLLM())
 
+    def test_single_call_sends_full_captions_and_every_frame_once(self):
+        frames = [{"timestamp": i * 10, "file": f"{i}.jpg"} for i in range(9)]
+        manifest = {"frames": frames, "sampling_notice": "Sampled.", "skipped_timestamps": []}
+        segments = [Segment(f"Sentence number {index} about queues.", index) for index in range(900)]
+        response = {"candidates": [{"content": {"parts": [{"text": "# Queues\n\n[[snapshot 0:10 | A queue]]"}]}}]}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for index in range(9):
+                (root / f"{index}.jpg").write_bytes(b"jpeg")
+            (root / "abcdefghijk.frames.json").write_text(json.dumps({
+                **manifest, "video_id": "abcdefghijk", "selection": SELECTION,
+                "requested_interval_seconds": 15, "max_frames": 40}))
+            captions = root / "captions.json"
+            captions.write_text(json.dumps([{"text": s.text, "start": s.start} for s in segments]))
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                    patch("beyond_the_video.core.urlopen") as urlopen, \
+                    patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+                urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
+                code = main(["abcdefghijk", "--mode", "vision", "--provider", "gemini", "--model", "gemini-test",
+                             "--single-call", "--transcript", str(captions), "--output", folder])
+            summary = json.loads((root / "abcdefghijk.summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertEqual(urlopen.call_count, 1)
+        payload = json.loads(urlopen.call_args.args[0].data)
+        parts = payload["contents"][0]["parts"]
+        self.assertEqual(sum("inlineData" in part for part in parts), 9)
+        self.assertIn("[0:00] Sentence number 0 ", parts[0]["text"])
+        self.assertIn("[14:59] Sentence number 899 ", parts[0]["text"])
+        self.assertEqual(payload["generationConfig"]["maxOutputTokens"], 48000)
+        self.assertIn("![A queue](1.jpg)", summary["summary_markdown"])
+        self.assertEqual(summary["visual_analysis"]["analyzed_frame_count"], 9)
+        self.assertNotIn("visual_notes_file", summary["visual_analysis"])
+
+    def test_single_call_rejects_oversized_requests_before_sending(self):
+        manifest = {"frames": [{"timestamp": 0, "file": "0.jpg"}], "sampling_notice": "Sampled.", "skipped_timestamps": []}
+        llm = FakeVisionLLM()
+        with tempfile.TemporaryDirectory() as folder, patch("beyond_the_video.vision.MAX_SINGLE_CALL_BYTES", 1000):
+            (Path(folder) / "0.jpg").write_bytes(b"x" * 1000)
+            with self.assertRaisesRegex(ClarityError, "--max-frames"):
+                analyze_video_single_call(Transcript("abcdefghijk", "none", "none", []), manifest, Path(folder), llm)
+        self.assertEqual(llm.image_batches, [])
+
     def test_visual_reduction_preserves_tail_and_bounds_requests(self):
         llm = FakeVisionLLM()
         result = reduce_visual_notes(["A" * 25000, "TAIL OBSERVATION"], llm)
@@ -260,7 +302,10 @@ class VisionTests(unittest.TestCase):
 
     def test_cli_rejects_incompatible_options(self):
         for options in [["--extract-only"], ["--mode", "vision", "--no-captions", "--transcript", "x.json"],
-                        ["--mode", "vision", "--extract-only", "--frame-interval", "nan"]]:
+                        ["--mode", "vision", "--extract-only", "--frame-interval", "nan"],
+                        ["--single-call", "--provider", "gemini"],
+                        ["--single-call", "--mode", "vision", "--provider", "ollama", "--model", "x"],
+                        ["--single-call", "--mode", "vision", "--provider", "gemini", "--extract-only"]]:
             with self.subTest(options=options), patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as caught:
                 main(["abcdefghijk"] + options)
             self.assertEqual(caught.exception.code, 2)

@@ -15,7 +15,7 @@ Reproduce frame extraction without a model key:
 
 ```sh
 python -m pip install -e ".[vision]"
-video-clarity NuWRAiYnjxw --mode vision --extract-only --output results/frames
+beyond-the-video NuWRAiYnjxw --mode vision --extract-only --output results/frames
 python -m unittest discover -s tests -v
 ```
 
@@ -27,7 +27,7 @@ Validated locally on Windows with Python 3.12.7 and youtube-transcript-api 1.2.4
 
 - `python -m pip install -e .`: editable package install and console entry point.
 - `python -m unittest discover -s tests -v`: 14 automated tests passed.
-- `video-clarity --help`: installed CLI runs.
+- `beyond-the-video --help`: installed CLI runs.
 - Offline CLI against `examples/demo.transcript.json`: writes transcript JSON, summary JSON, and Markdown.
 - Live CLI against `https://www.youtube.com/watch?v=NuWRAiYnjxw`: retrieved 218 English automatic-caption segments and wrote all three outputs. This verifies the Python caption extraction and basic mode on the requested video.
 

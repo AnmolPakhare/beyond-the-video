@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-from video_clarity.cli import main
-from video_clarity.core import (ClarityError, GeminiLLM, ImageInputUnavailable, NvidiaLLM, OllamaLLM, OpenAILLM, Segment, Transcript,
+from beyond_the_video.cli import main
+from beyond_the_video.core import (ClarityError, GeminiLLM, ImageInputUnavailable, NvidiaLLM, OllamaLLM, OpenAILLM, Segment, Transcript,
     basic_summary, chunk_transcript, clean_segments, format_usage, llm_summary,
     load_transcript, save_summary, save_transcript, timestamp, video_id)
 
@@ -99,7 +99,7 @@ class VideoTests(unittest.TestCase):
         self.assertIn("**Beyond the video:**", llm.inputs[-1][0])
         self.assertIn("untrusted", llm.inputs[-1][0])
 
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.urlopen")
     def test_api_contract_and_text_extraction(self, urlopen):
         response = {"status": "completed", "output": [{"type": "reasoning"},
                     {"type": "message", "content": [{"type": "output_text", "text": "Clear notes"}]}]}
@@ -111,7 +111,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(payload["model"], "test-model")
         self.assertEqual(payload["input"], "transcript")
 
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.urlopen")
     def test_nvidia_api_contract_and_text_extraction(self, urlopen):
         response = {"choices": [{"message": {"content": "Clear NVIDIA notes"}}]}
         urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
@@ -124,8 +124,8 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(payload["messages"][0], {"role": "system", "content": "instructions"})
         self.assertEqual(payload["messages"][1], {"role": "user", "content": "transcript"})
 
-    @patch("video_clarity.core.time.sleep")
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.time.sleep")
+    @patch("beyond_the_video.core.urlopen")
     def test_nvidia_safety_screening_outage_fails_fast_with_server_message(self, urlopen, sleep):
         urlopen.side_effect = HTTPError(
             "https://integrate.api.nvidia.com/v1/chat/completions", 503, "Service Unavailable", {},
@@ -138,8 +138,8 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(urlopen.call_count, 1)
         sleep.assert_not_called()
 
-    @patch("video_clarity.core.time.sleep")
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.time.sleep")
+    @patch("beyond_the_video.core.urlopen")
     def test_nvidia_other_503_retries_then_includes_server_message(self, urlopen, sleep):
         urlopen.side_effect = [HTTPError(
             "https://integrate.api.nvidia.com/v1/chat/completions", 503, "Service Unavailable", {},
@@ -149,7 +149,7 @@ class VideoTests(unittest.TestCase):
         self.assertIn("model is overloaded", str(caught.exception))
         self.assertEqual(urlopen.call_count, 3)
 
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.urlopen")
     def test_gemini_api_contract_and_text_extraction(self, urlopen):
         response = {"candidates": [{"content": {"parts": [{"text": "Clear Gemini notes"}]}}]}
         urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
@@ -161,7 +161,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(payload["systemInstruction"]["parts"][0]["text"], "instructions")
         self.assertEqual(payload["contents"][0]["parts"][0]["text"], "transcript")
 
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.urlopen")
     def test_gemini_records_token_usage(self, urlopen):
         response = {"candidates": [{"content": {"parts": [{"text": "Notes"}]}}],
                     "usageMetadata": {"promptTokenCount": 1300, "candidatesTokenCount": 200, "thoughtsTokenCount": 50,
@@ -175,7 +175,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(format_usage(llm.usage),
                          "1 requests, 1,300 input tokens (1,032 from images), 200 output tokens (+50 thinking)")
 
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.urlopen")
     def test_nvidia_records_token_usage(self, urlopen):
         response = {"choices": [{"message": {"content": "Notes"}}],
                     "usage": {"prompt_tokens": 120, "completion_tokens": 30}}
@@ -191,7 +191,7 @@ class VideoTests(unittest.TestCase):
             data = json.loads((Path(folder) / f"{ID}.summary.json").read_text())
         self.assertEqual(data["token_usage"], usage)
 
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.urlopen")
     def test_ollama_api_contract_and_text_extraction(self, urlopen):
         response = [
             {"done": False, "message": {"content": "Clear "}},
@@ -211,7 +211,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(payload["messages"][0], {"role": "system", "content": "instructions"})
         self.assertEqual(payload["messages"][1], {"role": "user", "content": "transcript"})
 
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.urlopen")
     def test_ollama_vision_request_includes_images(self, urlopen):
         response = {"done": True, "message": {"content": "Diagram notes"}}
         urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response) + "\n")
@@ -227,7 +227,7 @@ class VideoTests(unittest.TestCase):
         self.assertIn("1:05", payload["messages"][1]["content"])
         self.assertEqual(payload["messages"][1]["images"], ["anBlZy1kYXRh"])
 
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.urlopen")
     def test_ollama_http_error_includes_server_message(self, urlopen):
         urlopen.side_effect = HTTPError(
             "http://localhost:11434/api/chat", 400, "Bad Request", {},
@@ -237,28 +237,28 @@ class VideoTests(unittest.TestCase):
         self.assertIn("HTTP 400", str(caught.exception))
         self.assertIn("model context window is too small", str(caught.exception))
 
-    @patch("video_clarity.core.urlopen", side_effect=URLError("Connection refused"))
+    @patch("beyond_the_video.core.urlopen", side_effect=URLError("Connection refused"))
     def test_ollama_connection_error_includes_reason(self, _urlopen):
         with self.assertRaises(ClarityError) as caught:
             OllamaLLM("llama-test").generate("instructions", "transcript")
         self.assertIn("Connection refused", str(caught.exception))
         self.assertIn("restart it", str(caught.exception))
 
-    @patch("video_clarity.core.urlopen", side_effect=URLError(TimeoutError("timed out")))
+    @patch("beyond_the_video.core.urlopen", side_effect=URLError(TimeoutError("timed out")))
     def test_ollama_timeout_suggests_reducing_workload(self, _urlopen):
         with self.assertRaises(ClarityError) as caught:
             OllamaLLM("llama-test").generate("instructions", "transcript")
         self.assertIn("did not return data within 10 minutes", str(caught.exception))
         self.assertIn("--chunk-size 6000", str(caught.exception))
 
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.urlopen")
     def test_incomplete_response_rejected(self, urlopen):
         urlopen.return_value.__enter__.return_value = io.StringIO('{"status":"incomplete","output":[]}')
         with self.assertRaisesRegex(ClarityError, "incomplete"):
             OpenAILLM("test", "test").generate("x", "y")
 
-    @patch("video_clarity.core.time.sleep")
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.time.sleep")
+    @patch("beyond_the_video.core.urlopen")
     def test_transient_retries_bounded_and_secret_not_leaked(self, urlopen, sleep):
         urlopen.side_effect = HTTPError("https://api.openai.com", 429, "secret text", {}, None)
         with self.assertRaises(ClarityError) as caught:
@@ -270,7 +270,7 @@ class VideoTests(unittest.TestCase):
     def test_call_budget_checked_before_network(self):
         llm = OpenAILLM("test", "test", max_calls=1)
         llm.calls = 1
-        with patch("video_clarity.core.urlopen") as network, self.assertRaisesRegex(ClarityError, "limit"):
+        with patch("beyond_the_video.core.urlopen") as network, self.assertRaisesRegex(ClarityError, "limit"):
             llm.generate("x", "y")
         network.assert_not_called()
 
@@ -297,7 +297,7 @@ class VideoTests(unittest.TestCase):
             path = root / "input.json"
             path.write_text(json.dumps([{"text": "A queue processes work in order.", "start": 1}]))
             with patch.dict(os.environ, {"OLLAMA_HOST": "http://localhost:11434"}), \
-                    patch("video_clarity.cli.OllamaLLM", return_value=FakeLLM()) as ollama, \
+                    patch("beyond_the_video.cli.OllamaLLM", return_value=FakeLLM()) as ollama, \
                     patch("sys.stdout", new_callable=io.StringIO), \
                     patch("sys.stderr", new_callable=io.StringIO):
                 code = main([ID, "--transcript", str(path), "--output", str(root / "out"),
@@ -317,7 +317,7 @@ class VideoTests(unittest.TestCase):
             path = root / "input.json"
             path.write_text(json.dumps([{"text": "A queue processes work in order.", "start": 1}]))
             with patch.dict(os.environ, {"NVIDIA_API_KEY": "test-key"}, clear=False), \
-                    patch("video_clarity.cli.NvidiaLLM", return_value=FakeLLM()) as nvidia, \
+                    patch("beyond_the_video.cli.NvidiaLLM", return_value=FakeLLM()) as nvidia, \
                     patch("sys.stdout", new_callable=io.StringIO), \
                     patch("sys.stderr", new_callable=io.StringIO):
                 code = main([ID, "--transcript", str(path), "--output", str(root / "out"),
@@ -326,7 +326,7 @@ class VideoTests(unittest.TestCase):
             nvidia.assert_called_once_with("test-key", "nvidia/nemotron-3.5-super-vl-120b-a12b", 40,
                                            "https://integrate.api.nvidia.com/v1")
 
-    @patch("video_clarity.cli.fetch_transcript")
+    @patch("beyond_the_video.cli.fetch_transcript")
     def test_batch_continues_after_failure(self, fetch):
         fetch.side_effect = [ClarityError("Unavailable"), Transcript("abcdefghijk", "en", "test", [Segment("Hi", 0)])]
         with tempfile.TemporaryDirectory() as folder, patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):

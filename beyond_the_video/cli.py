@@ -1,4 +1,4 @@
-"""Command-line interface. Run python -m video_clarity --help."""
+"""Command-line interface. Run python -m beyond_the_video --help."""
 import argparse
 import os
 import math

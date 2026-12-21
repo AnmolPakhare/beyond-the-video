@@ -1,6 +1,6 @@
-# VideoClarity
+# BeyondTheVideo
 
-VideoClarity is a Python command-line tool that turns YouTube videos into learning notes. It can use spoken captions, or combine captions with actual video frames to capture diagrams, on-screen code, slide text, formulas, and demonstrations that speech alone can miss.
+BeyondTheVideo is a Python command-line tool that turns YouTube videos into learning notes. It can use spoken captions, or combine captions with actual video frames to capture diagrams, on-screen code, slide text, formulas, and demonstrations that speech alone can miss.
 
 Use it to review educational videos, revisit technical tutorials, or collect notes from several videos. LLM and vision modes explain concepts in everyday language and add clearly labeled background that the video leaves out. Timestamp links and saved frames let you review the source evidence.
 
@@ -38,7 +38,7 @@ When YouTube captions are unavailable, vision mode continues with visual evidenc
 
 The application runs locally in your terminal and writes its results to files.
 
-| Technology | Role in VideoClarity |
+| Technology | Role in BeyondTheVideo |
 | --- | --- |
 | **Python 3.10+** | Application language and runtime |
 | **youtube-transcript-api** (`>=1.2,<2`) | Retrieves manual or automatically generated YouTube captions and their timestamps |
@@ -48,7 +48,7 @@ The application runs locally in your terminal and writes its results to files.
 | **OpenCV headless / NumPy** (vision extra) | Decodes local video, samples frames, and saves JPEG images without opening a desktop window |
 | **Python standard library** | `argparse` handles CLI arguments; `urllib.request` sends provider requests; `dataclasses`, `json`, and `pathlib` manage transcript data and files; `re` and `collections.Counter` support basic excerpt selection |
 | **Markdown and JSON** | Store readable notes, structured summary output, and reusable transcripts on disk |
-| **pip, venv, and setuptools** | Install dependencies, isolate the Python environment, and package the `video-clarity` command |
+| **pip, venv, and setuptools** | Install dependencies, isolate the Python environment, and package the `beyond-the-video` command |
 | **unittest and unittest.mock** | Test parsing, summarization flow, exports, retries, and errors without paid API calls |
 | **GitHub Actions** | Runs the automated tests on Python 3.10, 3.12, and 3.13 |
 
@@ -65,13 +65,13 @@ Provider requests use Python's built-in HTTP client. The project does not requir
 ## Project structure
 
 ```text
-video_clarity/
+beyond_the_video/
   cli.py                  Command-line options and batch processing
   core.py                 Caption retrieval, summarization, and exports
   html_export.py          HTML page rendering and frame placement
   scenes.py               Choosing frames by on-screen content
   vision.py               Video download, frame extraction, and visual analysis
-  __main__.py             Entry point for python -m video_clarity
+  __main__.py             Entry point for python -m beyond_the_video
 tests/test_core.py        Automated tests
 tests/test_vision.py      Visual-analysis and real video-decoding tests
 examples/demo.transcript.json
@@ -119,7 +119,7 @@ python -m pip install -e ".[vision]"
 Set an API key and model for your provider. OpenAI remains the default; Gemini and Ollama can be selected with `--provider gemini` and `--provider ollama`. For vision mode, the selected model must accept image inputs.
 
 ```sh
-video-clarity "https://www.youtube.com/watch?v=NuWRAiYnjxw" --mode vision --output results/vision
+beyond-the-video "https://www.youtube.com/watch?v=NuWRAiYnjxw" --mode vision --output results/vision
 ```
 
 This downloads the video, saves sampled frames, analyzes diagrams and visible code, and produces notes that distinguish spoken claims, visual evidence, and generated examples. Readable on-screen code is requested in fenced code blocks; it is never executed. The video download is temporary; extracted JPEGs remain in the output directory. On reruns with the same frame settings, valid saved frames are reused so processing continues to analysis without downloading and extracting again.
@@ -133,16 +133,16 @@ Additional files in vision mode:
 
 ```sh
 # Inspect extracted frames first, without an API key or LLM charges
-video-clarity NuWRAiYnjxw --mode vision --extract-only --output results/frames
+beyond-the-video NuWRAiYnjxw --mode vision --extract-only --output results/frames
 
 # Analyze a local copy of the same video instead of downloading it
-video-clarity NuWRAiYnjxw --mode vision --video-file lecture.mp4
+beyond-the-video NuWRAiYnjxw --mode vision --video-file lecture.mp4
 
 # Analyze visuals without retrieving captions
-video-clarity NuWRAiYnjxw --mode vision --video-file lecture.mp4 --no-captions
+beyond-the-video NuWRAiYnjxw --mode vision --video-file lecture.mp4 --no-captions
 
 # Use denser samples for slides and code (more images can increase API cost)
-video-clarity NuWRAiYnjxw --mode vision --frame-interval 5 --max-frames 80 --max-calls 60
+beyond-the-video NuWRAiYnjxw --mode vision --frame-interval 5 --max-frames 80 --max-calls 60
 ```
 
 By default, the budget is one frame per 15 seconds of video, up to 40. Fewer are used when the screen changes less often. When there are more distinct views than the budget allows, those that stay on screen longest and show the most detail are preferred, spread across the video. Scanning decodes the whole video once. `--max-frames` accepts 2–200. `--max-download-mb` defaults to 500 MiB. Local files should contain the same footage and timeline as the supplied YouTube ID so timestamp links remain useful.
@@ -156,13 +156,13 @@ Start Ollama, download a model, then select it with `--provider ollama`. No API 
 ```powershell
 ollama pull llama3.2
 $env:OLLAMA_MODEL = 'llama3.2'
-video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider ollama --mode llm
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider ollama --mode llm
 ```
 
 Or specify the model directly:
 
 ```powershell
-video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider ollama --model llama3.2 --mode llm
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider ollama --model llama3.2 --mode llm
 ```
 
 Ollama requests use its local `/api/chat` endpoint. This project sends transcript text and, in vision mode, sampled frame images to the configured Ollama server.
@@ -170,7 +170,7 @@ Ollama requests use its local `/api/chat` endpoint. This project sends transcrip
 ## Try transcript-only mode
 
 ```sh
-video-clarity "https://www.youtube.com/watch?v=NuWRAiYnjxw"
+beyond-the-video "https://www.youtube.com/watch?v=NuWRAiYnjxw"
 ```
 
 This runs basic mode without an LLM key. Results are written to `results/`:
@@ -193,14 +193,14 @@ Windows PowerShell:
 ```powershell
 $env:OPENAI_API_KEY = 'YOUR_API_KEY'
 $env:OPENAI_MODEL = 'YOUR_MODEL_ID'
-video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --mode llm
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --mode llm
 ```
 
 NVIDIA:
 
 ```powershell
 $env:NVIDIA_API_KEY = 'YOUR_NVIDIA_API_KEY'
-video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider nvidia --mode llm
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider nvidia --mode llm
 ```
 
 NVIDIA mode defaults to `nvidia/nemotron-3.5-super-vl-120b-a12b`. Override it with `--model` or `NVIDIA_MODEL`; set `NVIDIA_BASE_URL` to use a compatible NVIDIA OpenAI chat-completions endpoint.
@@ -210,13 +210,13 @@ Gemini:
 ```powershell
 $env:GEMINI_API_KEY = 'YOUR_GEMINI_API_KEY'
 $env:GEMINI_MODEL = 'gemini-2.5-flash'
-video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini --mode llm
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini --mode llm
 ```
 
 For Gemini vision mode, use a model that your key exposes through `generateContent` and that accepts image input. `gemini-2.5-flash` is a supported starting point:
 
 ```powershell
-video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini --model gemini-2.5-flash --mode vision --output results\gemini-vision
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini --model gemini-2.5-flash --mode vision --output results\gemini-vision
 ```
 
 If a Gemma model returns HTTP 404, it is not available for that API key or endpoint. List the models available to your key before selecting one:
@@ -235,7 +235,7 @@ macOS/Linux:
 ```sh
 export OPENAI_API_KEY='YOUR_API_KEY'
 export OPENAI_MODEL='YOUR_MODEL_ID'
-video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --mode llm
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --mode llm
 ```
 
 The structure of the notes follows the kind of video: steps for a tutorial, connected ideas for a lecture, and so on. The model may also add prerequisites, intuition, worked examples or corrections from its own knowledge, always in a separate **Beyond the video** box. Prompts require it to keep these apart from what the video said or showed. This is a prompting safeguard, not a factuality guarantee; verify important claims against the timestamped source.
@@ -246,22 +246,22 @@ LLM mode sends caption text and intermediate notes to the selected provider. Rem
 
 ```sh
 # Multiple videos
-video-clarity 'VIDEO_URL_1' 'VIDEO_URL_2' --output results/batch
+beyond-the-video 'VIDEO_URL_1' 'VIDEO_URL_2' --output results/batch
 
 # Caption preference: Hindi first, English second
-video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --languages hi en
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --languages hi en
 
 # Explain in Hindi (requires LLM configuration)
-video-clarity 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --mode llm --output-language Hindi
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --mode llm --output-language Hindi
 
 # Reuse retrieved captions without contacting YouTube
-video-clarity NuWRAiYnjxw --transcript results/NuWRAiYnjxw.transcript.json --mode llm
+beyond-the-video NuWRAiYnjxw --transcript results/NuWRAiYnjxw.transcript.json --mode llm
 
 # Fully offline demo using a synthetic transcript
-video-clarity abcdefghijk --transcript examples/demo.transcript.json --output results/demo
+beyond-the-video abcdefghijk --transcript examples/demo.transcript.json --output results/demo
 
 # Alternative invocation
-python -m video_clarity --help
+python -m beyond_the_video --help
 ```
 
 `--transcript` accepts one video and either an array of `{ "text": "...", "start": 0, "duration": 2 }` rows or an object with `video_id`, `language`, and `segments`. Timestamps are seconds. Input must be in chronological order.

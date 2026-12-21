@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "video-clarity"
+name = "beyond-the-video"
 version = "0.2.0"
 description = "Turn YouTube captions and video frames into timestamped learning notes"
 requires-python = ">=3.10"
@@ -13,7 +13,7 @@ dependencies = ["youtube-transcript-api>=1.2,<2"]
 vision = ["yt-dlp[default]>=2026.3.17", "opencv-python-headless>=4.10,<5"]
 
 [project.scripts]
-video-clarity = "video_clarity.cli:main"
+beyond-the-video = "beyond_the_video.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["video_clarity*"]
+include = ["beyond_the_video*"]

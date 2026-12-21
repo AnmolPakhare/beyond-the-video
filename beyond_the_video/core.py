@@ -654,7 +654,7 @@ def _source_note(visual_metadata: dict | None) -> str:
 def save_summary(transcript: Transcript, summary: str, mode: str, output: Path, model: str | None = None,
                  visual_metadata: dict | None = None, token_usage: dict | None = None) -> Path:
     output.mkdir(parents=True, exist_ok=True)
-    header = (f"# VideoClarity learning notes\n\n"
+    header = (f"# BeyondTheVideo learning notes\n\n"
               f"Video: https://www.youtube.com/watch?v={transcript.video_id}\n\n"
               f"Source: {transcript.source} · Caption language: {transcript.language} · Mode: {mode}\n\n"
               + _source_note(visual_metadata) + "\n\n")

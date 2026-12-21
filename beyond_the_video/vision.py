@@ -192,7 +192,7 @@ def prepare_frames(identifier: str, output: Path, video_file: Path | None,
         return existing
     if video_file:
         return extract_frames(video_file, output, identifier, interval, max_frames)
-    with tempfile.TemporaryDirectory(prefix="video-clarity-download-") as folder:
+    with tempfile.TemporaryDirectory(prefix="beyond-the-video-download-") as folder:
         video = download_video(identifier, Path(folder), max_mb)
         return extract_frames(video, output, identifier, interval, max_frames)
 

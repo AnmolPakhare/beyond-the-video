@@ -399,7 +399,7 @@ def render_page(video_id: str, summary: str, meta: str, source_note: str,
     if frames and FRAME_INDEX_HEADING in summary:
         # The Markdown export lists every frame at the end; here they are placed in context instead.
         summary = summary.rpartition(FRAME_INDEX_HEADING)[0]
-    title = "VideoClarity learning notes"
+    title = "BeyondTheVideo learning notes"
     first = re.match(r"\s*#\s+(.+?)\s*#*\s*(?:\n|$)", summary)
     renderer = _Renderer(video_id, frames, chosen=any(f"]({frame['file']})" in summary for frame in frames))
     heading = title

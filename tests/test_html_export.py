@@ -1,6 +1,6 @@
 import unittest
 
-from video_clarity.html_export import render_page
+from beyond_the_video.html_export import render_page
 
 ID = "abcdefghijk"
 

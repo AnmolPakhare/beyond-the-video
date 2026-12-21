@@ -6,9 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from video_clarity.cli import main
-from video_clarity.core import ClarityError, ImageInputUnavailable, OpenAILLM, Segment, Transcript, save_summary
-from video_clarity.vision import (SELECTION, analyze_video, extract_frames, load_existing_frames, place_snapshots,
+from beyond_the_video.cli import main
+from beyond_the_video.core import ClarityError, ImageInputUnavailable, OpenAILLM, Segment, Transcript, save_summary
+from beyond_the_video.vision import (SELECTION, analyze_video, extract_frames, load_existing_frames, place_snapshots,
                                   prepare_frames, reduce_visual_notes, sample_times)
 
 try:
@@ -49,8 +49,8 @@ class VisionTests(unittest.TestCase):
             }
             manifest_path = output / "abcdefghijk.frames.json"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            with patch("video_clarity.vision.download_video") as download, \
-                    patch("video_clarity.vision.extract_frames") as extract:
+            with patch("beyond_the_video.vision.download_video") as download, \
+                    patch("beyond_the_video.vision.extract_frames") as extract:
                 cached, cached_path = prepare_frames("abcdefghijk", output, None, 15, 40, 500)
             self.assertEqual(cached, manifest)
             self.assertEqual(cached_path, manifest_path)
@@ -72,7 +72,7 @@ class VisionTests(unittest.TestCase):
             (output / "abcdefghijk.frames.json").write_text(json.dumps(manifest), encoding="utf-8")
             replacement = ({"frames": [], "sampling_notice": "", "skipped_timestamps": []},
                            output / "new.frames.json")
-            with patch("video_clarity.vision.extract_frames", return_value=replacement) as extract:
+            with patch("beyond_the_video.vision.extract_frames", return_value=replacement) as extract:
                 result = prepare_frames("abcdefghijk", output, Path("video.mp4"), 15, 40, 500)
             self.assertEqual(result, replacement)
             extract.assert_called_once_with(Path("video.mp4"), output, "abcdefghijk", 15, 40)
@@ -89,7 +89,7 @@ class VisionTests(unittest.TestCase):
             with self.subTest(values=(duration, interval, limit)), self.assertRaises(ClarityError):
                 sample_times(duration, interval, limit)
 
-    @patch("video_clarity.core.urlopen")
+    @patch("beyond_the_video.core.urlopen")
     def test_vision_api_sends_frame_bytes_with_timestamp_and_high_detail(self, request):
         response = {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "Diagram"}]}]}
         request.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
@@ -340,7 +340,7 @@ class VideoExtractionTests(unittest.TestCase):
 
     def test_extract_only_cli_works_without_key_or_captions(self):
         output = self.root / "cli"
-        with patch.dict("os.environ", {}, clear=True), patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO), patch("video_clarity.cli.fetch_transcript") as fetch:
+        with patch.dict("os.environ", {}, clear=True), patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO), patch("beyond_the_video.cli.fetch_transcript") as fetch:
             code = main(["abcdefghijk", "--mode", "vision", "--extract-only", "--no-captions",
                          "--video-file", str(self.clip), "--output", str(output), "--max-frames", "3"])
         self.assertEqual(code, 0)

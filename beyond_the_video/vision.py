@@ -1,6 +1,7 @@
 """Download video, sample real frames, and combine visual evidence with captions."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -10,7 +11,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from .core import (BEYOND_VIDEO, NOTE_STYLE, PART_STYLE, ClarityError, ImageInputUnavailable, Transcript, caption_notes,
+from .core import (BEYOND_VIDEO, NOTE_STYLE, PART_STYLE, ClarityError, ImageInputUnavailable, PartStore, Transcript, caption_notes,
                    chunk_transcript, coverage_target, link_timestamps, timestamp, write_in_parts)
 from .scenes import choose_scenes, find_scenes
 
@@ -335,17 +336,24 @@ def _send_frames(llm, instructions: str, material: dict, frames: list[dict], out
 
 def analyze_video_in_parts(transcript: Transcript, manifest: dict, output: Path, llm,
                            output_language: str = "English", minutes: float = 8,
-                           check: bool = True) -> tuple[str, dict]:
+                           check: bool = True, store: PartStore | None = None) -> tuple[str, dict]:
     """Write the notes for each stretch of video from its own captions and frames."""
     frames = manifest["frames"]
 
+    def shown(start, end):
+        return [frame for frame in frames if start <= frame["timestamp"] < end]
+
     def send(instructions, material, start, end):
-        shown = [frame for frame in frames if start <= frame["timestamp"] < end]
-        return _send_frames(llm, instructions, material, shown, output, "Lower --max-frames or --part-minutes.")
+        return _send_frames(llm, instructions, material, shown(start, end), output,
+                            "Lower --max-frames or --part-minutes.")
+
+    def evidence(start, end):
+        return [[_describe_snapshot(frame), hashlib.sha256((output / frame["file"]).read_bytes()).hexdigest()]
+                for frame in shown(start, end)]
 
     notes = write_in_parts(transcript, llm, output_language, minutes,
                            _synthesis_instructions(output_language, FRAME_SOURCES, PART_STYLE), send,
-                           max(frame["timestamp"] for frame in frames) + 0.001, check)
+                           max(frame["timestamp"] for frame in frames) + 0.001, check, store, evidence)
     return _finish_notes(notes, transcript, manifest, frames, {"part_minutes": minutes})
 
 

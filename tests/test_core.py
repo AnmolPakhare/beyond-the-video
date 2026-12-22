@@ -1,14 +1,19 @@
 import io
 import json
 import os
+import ssl
 import tempfile
+import threading
 import unittest
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
 
 from beyond_the_video.cli import main
-from beyond_the_video.core import (ClarityError, GeminiLLM, ImageInputUnavailable, NvidiaLLM, OllamaLLM, OpenAILLM, RecordedLLM, apply_check, link_timestamps, Segment, Transcript,
+from beyond_the_video.core import (ClarityError, GeminiLLM, ImageInputUnavailable, NvidiaLLM, OllamaLLM, OpenAILLM, PartStore, RecordedLLM, apply_check, link_timestamps, Segment, Transcript,
     basic_summary, chunk_transcript, clean_segments, format_usage, llm_summary, llm_summary_in_parts,
     load_transcript, save_summary, save_transcript, timestamp, video_id)
 
@@ -143,11 +148,11 @@ class VideoTests(unittest.TestCase):
     def test_nvidia_other_503_retries_then_includes_server_message(self, urlopen, sleep):
         urlopen.side_effect = [HTTPError(
             "https://integrate.api.nvidia.com/v1/chat/completions", 503, "Service Unavailable", {},
-            io.BytesIO(b'{"error":{"message":"model is overloaded"}}')) for _ in range(3)]
+            io.BytesIO(b'{"error":{"message":"model is overloaded"}}')) for _ in range(5)]
         with self.assertRaises(ClarityError) as caught:
             NvidiaLLM("test-key", "nvidia/test").generate("instructions", "transcript")
         self.assertIn("model is overloaded", str(caught.exception))
-        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual(urlopen.call_count, 5)
 
     @patch("beyond_the_video.core.urlopen")
     def test_gemini_api_contract_and_text_extraction(self, urlopen):
@@ -263,9 +268,77 @@ class VideoTests(unittest.TestCase):
         urlopen.side_effect = HTTPError("https://api.openai.com", 429, "secret text", {}, None)
         with self.assertRaises(ClarityError) as caught:
             OpenAILLM("secret-key", "test").generate("x", "y")
-        self.assertEqual(urlopen.call_count, 3)
-        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(urlopen.call_count, 5)
+        for call, delay in zip(sleep.call_args_list, (5, 10, 20, 40), strict=True):
+            self.assertTrue(delay <= call.args[0] <= delay + 1)
         self.assertNotIn("secret", str(caught.exception))
+
+    def test_retry_waits_as_long_as_the_provider_asks(self):
+        later = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True)
+        retry_info = b'{"error": {"details": [{"retryDelay": "37.5s"}]}}'
+        daily = b'{"error": {"details": [{"quotaId": "GenerateRequestsPerDayPerProject"}, {"retryDelay": "3s"}]}}'
+        for headers, body, low, high in [
+                ({"Retry-After": "30"}, b"", 30, 31), ({"Retry-After": later}, b"", 55, 61),
+                ({"Retry-After": "soon"}, b"", 5, 6), ({}, retry_info, 37.5, 38.5),
+                ({"Retry-After": "3600"}, b"", None, None), ({}, daily, None, None),
+                ({}, b'{"error": {"code": "insufficient_quota"}}', None, None)]:
+            success = MagicMock()
+            success.__enter__.return_value = io.StringIO('{"candidates": [{"content": {"parts": [{"text": "Notes"}]}}]}')
+            error = HTTPError("https://example.com", 429, "Too Many Requests", headers, io.BytesIO(body))
+            with self.subTest(headers=headers, body=body), \
+                    patch("beyond_the_video.core.urlopen", side_effect=[error, success]), \
+                    patch("beyond_the_video.core.time.sleep") as sleep, \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                llm = GeminiLLM("test-key", "gemini-test")
+                if low is None:
+                    with self.assertRaisesRegex(ClarityError, "HTTP 429"):
+                        llm.generate("i", "m")
+                    sleep.assert_not_called()
+                else:
+                    self.assertEqual(llm.generate("i", "m"), "Notes")
+                    self.assertTrue(low <= sleep.call_args.args[0] <= high)
+
+    @patch("beyond_the_video.core.time.sleep")
+    def test_errors_that_waiting_cannot_fix_are_not_retried(self, sleep):
+        certificate = URLError(ssl.SSLCertVerificationError("self-signed certificate"))
+        for error in [HTTPError("https://example.com", 401, "Unauthorized", {}, None), certificate,
+                      TimeoutError("The read operation timed out")]:
+            with self.subTest(error=error), patch("beyond_the_video.core.urlopen", side_effect=error) as urlopen, \
+                    patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(ClarityError):
+                GeminiLLM("test-key", "gemini-test").generate("i", "m")
+            self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
+    @patch("beyond_the_video.core.time.sleep")
+    def test_dropped_connections_are_retried(self, sleep):
+        answers = iter(["busy", "drop", "partial", "ok"])
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                answer = next(answers)
+                body = json.dumps({"choices": [{"message": {"content": "Notes"}}]}).encode()
+                self.close_connection = True
+                if answer == "drop":
+                    return
+                self.send_response(503 if answer == "busy" else 200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[:10] if answer == "partial" else body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        llm = NvidiaLLM("test-key", "test", base_url=f"http://127.0.0.1:{server.server_port}")
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(llm.generate("i", "m"), "Notes")
+        self.assertEqual((sleep.call_count, llm.calls), (3, 1))
+        self.assertIn("temporarily unavailable (HTTP 503). Trying again in", stderr.getvalue())
+        self.assertIn("(attempt 4 of 5)", stderr.getvalue())
 
     def test_call_budget_checked_before_network(self):
         llm = OpenAILLM("test", "test", max_calls=1)
@@ -454,6 +527,86 @@ class VideoTests(unittest.TestCase):
         llm.low_thinking = True
         self.assertEqual(llm.generate("i", "m"), "Notes")
         self.assertNotIn("thinkingConfig", json.loads(urlopen.call_args.args[0].data)["generationConfig"])
+
+    def test_rerun_continues_after_the_last_finished_part(self):
+        steps, failing = [], set()
+
+        class FakeLLM:
+            model = "test-model"
+
+            def generate(self, instructions, material):
+                if "exactly three things" in instructions:
+                    step = "recap"
+                elif "sections_already_written" in material:
+                    step = "notes " + json.loads(material)["part"][0]
+                else:
+                    step = "check " + json.loads(material)["captions"].split()[1]
+                steps.append(step)
+                if step in failing:
+                    raise ClarityError("Service unavailable")
+                if step == "recap":
+                    return "# Title\n\nOverview."
+                if step.startswith("check"):
+                    return '{"replace": [], "add": []}'
+                return f"## Topic {step[-1]}\n\n1. A point. [0:05]"
+
+        def run(root, minutes="8", model="test-model"):
+            steps.clear()
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                    patch("beyond_the_video.cli.GeminiLLM", side_effect=lambda *args: FakeLLM()), \
+                    patch.object(FakeLLM, "model", model), \
+                    patch("sys.stdout", new_callable=io.StringIO), \
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                code = main([ID, "--transcript", str(root / "input.json"), "--output", str(root), "--provider", "gemini",
+                             "--model", model, "--mode", "llm", "--part-minutes", minutes])
+            return code, list(steps), stderr.getvalue()
+
+        everything = ["notes 1", "check One", "notes 2", "check Two", "recap"]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "input.json").write_text(json.dumps([{"text": "One", "start": 0}, {"text": "Two", "start": 900}]))
+            saved = root / f"{ID}.parts.json"
+
+            failing = {"notes 2"}
+            code, sent, errors = run(root)
+            self.assertEqual((code, sent), (1, everything[:3]))
+            self.assertIn("Run the same command again", errors)
+            self.assertFalse((root / f"{ID}.summary.md").exists())
+
+            failing = set()
+            self.assertEqual(run(root, model="other-model")[1], everything)  # Another model shares nothing.
+
+            failing = {"notes 2"}
+            run(root)
+            failing = set()
+            code, sent, errors = run(root)
+            self.assertEqual((code, sent), (0, everything[2:]))
+            self.assertIn("Reusing saved notes for part 1 of 2", errors)
+            notes = (root / f"{ID}.summary.md").read_text(encoding="utf-8")
+            self.assertLess(notes.index("## Topic 1"), notes.index("## Topic 2"))
+            self.assertFalse(saved.exists())
+            self.assertEqual(run(root)[1], everything)  # A finished run is not reused.
+
+            failing = {"check One", "recap"}
+            self.assertEqual(run(root)[0], 0)
+            self.assertTrue(saved.exists())
+            failing = set()
+            self.assertEqual(run(root)[1], ["check One", "recap"])
+
+            saved.write_text('{"parts": {"key"', encoding="utf-8")  # A damaged file is ignored.
+            self.assertEqual(run(root)[1], everything)
+
+    def test_unwritable_part_store_does_not_stop_the_notes(self):
+        class FakeLLM:
+            def generate(self, instructions, material):
+                return "## Topic\n\n1. A point. [0:05]"
+
+        with tempfile.TemporaryDirectory() as folder, patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            store = PartStore(Path(folder))
+            notes = llm_summary_in_parts(Transcript(ID, "en", "test", [Segment("Hi", 0)]), FakeLLM(), check=False,
+                                         store=store)
+        self.assertIn("A point.", notes)
+        self.assertIn("could not save this part", stderr.getvalue())
 
     def test_parts_survive_a_failed_recap(self):
         class FakeLLM:

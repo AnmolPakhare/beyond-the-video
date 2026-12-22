@@ -5,7 +5,7 @@ import math
 import sys
 from pathlib import Path
 
-from .core import (ClarityError, GeminiLLM, format_usage, NvidiaLLM, OllamaLLM, OpenAILLM, RecordedLLM, Transcript, basic_summary, fetch_transcript,
+from .core import (ClarityError, GeminiLLM, format_usage, NvidiaLLM, OllamaLLM, OpenAILLM, PartStore, RecordedLLM, Transcript, basic_summary, fetch_transcript,
                    llm_summary, llm_summary_in_parts, load_transcript, save_summary, save_transcript, video_id)
 
 
@@ -22,7 +22,7 @@ def main(argv=None):
     parser.add_argument("--transcript", type=Path, help="Saved JSON transcript; accepts exactly one video")
     parser.add_argument("--output", type=Path, default=Path("results"))
     parser.add_argument("--chunk-size", type=int, default=12000)
-    parser.add_argument("--max-calls", type=int, default=40, help="Maximum logical LLM calls per video (each may retry twice)")
+    parser.add_argument("--max-calls", type=int, default=40, help="Maximum logical LLM calls per video (retries are not counted)")
     parser.add_argument("--single-call", action="store_true",
                         help="Send the captions and all frames in one request (llm/vision mode, Gemini only)")
     parser.add_argument("--part-minutes", type=float,
@@ -96,8 +96,11 @@ def main(argv=None):
 
     failures = 0
     for value in args.videos:
+        store = None
         try:
             identifier = video_id(value)
+            if args.part_minutes:
+                store = PartStore(args.output / f"{identifier}.parts.json")
             print(f"Reading captions for {identifier}...", file=sys.stderr)
             if args.transcript:
                 transcript = load_transcript(args.transcript, identifier)
@@ -135,7 +138,7 @@ def main(argv=None):
                 if args.part_minutes:
                     summary, visual_metadata = analyze_video_in_parts(transcript, manifest, args.output, llm,
                                                                       args.output_language, args.part_minutes,
-                                                                      not args.no_check)
+                                                                      not args.no_check, store)
                 elif args.single_call:
                     summary, visual_metadata = analyze_video_single_call(transcript, manifest, args.output, llm,
                                                                          args.output_language)
@@ -146,7 +149,7 @@ def main(argv=None):
                 llm = RecordedLLM(create_llm(), args.output / f"{identifier}.llm-calls.jsonl", args.provider)
                 if args.part_minutes:
                     summary = llm_summary_in_parts(transcript, llm, args.output_language, args.part_minutes,
-                                                   not args.no_check)
+                                                   not args.no_check, store)
                 else:
                     summary = llm_summary(transcript, llm, args.output_language,
                                           sys.maxsize if args.single_call else args.chunk_size)
@@ -155,6 +158,8 @@ def main(argv=None):
             summary_path = save_summary(transcript, summary, args.mode, args.output,
                                         args.model if args.mode in ("llm", "vision") else None, visual_metadata,
                                         getattr(llm, "usage", None))
+            if store:
+                store.finish()
             if getattr(llm, "usage", None):
                 print(f"Token usage: {format_usage(llm.usage)}", file=sys.stderr)
             print(summary_path)
@@ -162,4 +167,6 @@ def main(argv=None):
         except (ClarityError, OSError) as exc:
             failures += 1
             print(f"Error for {value}: {exc}", file=sys.stderr)
+            if store and store.parts:
+                print("The finished parts are saved. Run the same command again to continue from there.", file=sys.stderr)
     return 1 if failures else 0

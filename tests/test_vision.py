@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from beyond_the_video.cli import main
-from beyond_the_video.core import ClarityError, ImageInputUnavailable, OpenAILLM, Segment, Transcript, save_summary
+from beyond_the_video.core import ClarityError, ImageInputUnavailable, OpenAILLM, PartStore, Segment, Transcript, save_summary
 from beyond_the_video.vision import (SELECTION, analyze_video, analyze_video_in_parts, analyze_video_single_call, download_video, extract_frames, load_existing_frames, place_snapshots,
                                   prepare_frames, reduce_visual_notes, sample_times)
 
@@ -308,6 +308,25 @@ class VisionTests(unittest.TestCase):
         self.assertLess(summary.index("## Topic 3"), summary.index("## Recap"))
         self.assertIn("Point 3. [0:10](https://youtu.be/abcdefghijk?t=10)", summary)
         self.assertEqual(metadata["analyzed_frame_count"], 15)
+
+    def test_changed_frame_rewrites_only_its_part(self):
+        frames = [{"timestamp": 0.0, "file": "0.jpg"}, {"timestamp": 900.0, "file": "1.jpg"}]
+        manifest = {"frames": frames, "sampling_notice": "Sampled.", "skipped_timestamps": []}
+        with tempfile.TemporaryDirectory() as folder, patch("sys.stderr", new_callable=io.StringIO):
+            root = Path(folder)
+            for frame in frames:
+                (root / frame["file"]).write_bytes(b"jpeg")
+
+            def sent():
+                llm = FakeVisionLLM()
+                analyze_video_in_parts(Transcript("abcdefghijk", "en", "test", []), manifest, root, llm,
+                                       store=PartStore(root / "parts.json"))
+                return [seconds for *_, images in llm.image_batches for seconds, _ in images]
+
+            self.assertEqual(sent(), [0.0, 900.0])
+            self.assertEqual(sent(), [])
+            (root / "1.jpg").write_bytes(b"another image")
+            self.assertEqual(sent(), [900.0])
 
     def test_single_call_rejects_oversized_requests_before_sending(self):
         manifest = {"frames": [{"timestamp": 0, "file": "0.jpg"}], "sampling_notice": "Sampled.", "skipped_timestamps": []}

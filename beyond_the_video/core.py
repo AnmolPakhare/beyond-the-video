@@ -3,14 +3,20 @@ from __future__ import annotations
 
 import html
 import base64
+import hashlib
 import json
 import math
+import os
+import random
 import re
+import ssl
 import sys
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException, InvalidURL
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
@@ -212,6 +218,70 @@ def basic_summary(transcript: Transcript) -> str:
     return "\n".join(lines)
 
 
+RETRY_DELAYS = (5, 10, 20, 40)  # Seconds before each retry, unless the provider asks for another wait.
+MAX_RETRY_WAIT = 120  # A longer requested wait means a used-up quota, not a short outage.
+
+
+def _requested_wait(exc: HTTPError) -> float | None:
+    """Seconds the provider asks to wait, from the Retry-After header or Gemini's retryDelay."""
+    value = exc.headers.get("Retry-After") if exc.headers else None
+    if value:
+        try:
+            seconds = float(value)
+        except ValueError:
+            try:
+                seconds = parsedate_to_datetime(value).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                seconds = math.nan
+        if math.isfinite(seconds):
+            return max(0.0, seconds)
+    match = re.search(rb'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', exc.body)
+    return float(match[1]) if match else None
+
+
+def _send(request: Request, name: str, timeout: float, give_up=lambda body: False, read=json.load,
+          delays: tuple = RETRY_DELAYS, reconnect: bool = True):
+    """Send a request and return read(response), retrying problems that are likely to pass.
+
+    Raises the last error. HTTP errors carry their response as exc.body, because it can only be read once.
+    """
+    for attempt in range(len(delays) + 1):
+        wait = None
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                return read(response)
+        except HTTPError as exc:
+            try:
+                exc.body = exc.read() or b""
+            except (OSError, HTTPException, AttributeError, KeyError, ValueError):
+                exc.body = b""
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt == len(delays) or give_up(exc.body):
+                raise
+            if re.search(rb'insufficient_quota|"quotaId"\s*:\s*"[^"]*PerDay', exc.body):
+                raise  # Out of credit or over a daily limit: waiting a minute does not help.
+            wait = _requested_wait(exc)
+            if wait is not None and wait > MAX_RETRY_WAIT:
+                print(f"  {name} asks to wait {wait / 60:.0f} minutes, so this request is not retried.", file=sys.stderr)
+                raise
+            problem = "is limiting requests" if exc.code == 429 else "is temporarily unavailable"
+            problem += f" (HTTP {exc.code})"
+        except (HTTPException, OSError) as exc:
+            if isinstance(exc, TimeoutError):
+                print(f"  {name} accepted the request but did not answer in time. It is not sent again, because the "
+                      "provider may still charge for it.", file=sys.stderr)
+                raise
+            # An invalid address or certificate will not fix itself.
+            if (not reconnect or attempt == len(delays) or isinstance(exc, InvalidURL)
+                    or isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError)):
+                raise
+            problem = "could not be reached, or the connection dropped"
+        # A little randomness keeps several runs from retrying at the same moment.
+        wait = (delays[attempt] if wait is None else max(1, wait)) + random.random()
+        print(f"  {name} {problem}. Trying again in {wait:.0f} seconds "
+              f"(attempt {attempt + 2} of {len(delays) + 1})...", file=sys.stderr)
+        time.sleep(wait)
+
+
 class OpenAILLM:
     def __init__(self, api_key: str, model: str, max_calls: int = 40):
         if not api_key or not model:
@@ -242,20 +312,14 @@ class OpenAILLM:
                               "input": material, "store": False, "max_output_tokens": 16000}).encode()
         request = Request("https://api.openai.com/v1/responses", data=payload,
                           headers={"Authorization": "Bearer " + self.api_key, "Content-Type": "application/json"})
-        for attempt in range(3):
-            try:
-                with urlopen(request, timeout=300) as response:
-                    data = self.last_response = json.load(response)
-                break
-            except HTTPError as exc:
-                if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
-                    time.sleep(2 ** attempt)
-                    continue
-                raise ClarityError(f"LLM request failed (HTTP {exc.code}). Check the API key, model access, quota, and service status.") from exc
-            except (URLError, TimeoutError, OSError) as exc:
-                raise ClarityError("Could not reach the LLM service. Transcript is saved; retry later.") from exc
-            except ValueError as exc:
-                raise ClarityError("The LLM service returned invalid JSON.") from exc
+        try:
+            data = self.last_response = _send(request, "The LLM service", 300)
+        except HTTPError as exc:
+            raise ClarityError(f"LLM request failed (HTTP {exc.code}). Check the API key, model access, quota, and service status.") from exc
+        except (HTTPException, OSError) as exc:
+            raise ClarityError("Could not reach the LLM service. Transcript is saved; retry later.") from exc
+        except ValueError as exc:
+            raise ClarityError("The LLM service returned invalid JSON.") from exc
         usage = data.get("usage") if isinstance(data, dict) else None
         if isinstance(usage, dict):
             details = usage.get("output_tokens_details")
@@ -307,33 +371,27 @@ class NvidiaLLM:
         request = Request(self.base_url + "/chat/completions", data=payload,
                           headers={"Authorization": "Bearer " + self.api_key,
                                    "Accept": "application/json", "Content-Type": "application/json"})
-        for attempt in range(3):
-            try:
-                with urlopen(request, timeout=300) as response:
-                    data = self.last_response = json.load(response)
-                break
-            except HTTPError as exc:
-                message = _nvidia_error_message(exc)
-                # A failed image safety screening is a service outage that quick retries cannot fix.
-                safety_outage = "safety screening" in message.lower()
-                if exc.code in (429, 500, 502, 503, 504) and attempt < 2 and not safety_outage:
-                    time.sleep(2 ** attempt)
-                    continue
-                detail = f" NVIDIA says: {message}" if message else ""
-                if safety_outage:
-                    raise ImageInputUnavailable(
-                        f"NVIDIA request failed (HTTP {exc.code}).{detail} NVIDIA's image safety screening is down, "
-                        "so requests with frames are rejected. Retry vision mode later, use --mode llm, "
-                        "or use another provider. Extracted frames remain saved."
-                    ) from exc
-                raise ClarityError(
-                    f"NVIDIA request failed (HTTP {exc.code}).{detail} "
-                    "Check the API key, model access, quota, and service status."
+        try:
+            data = self.last_response = _send(request, "NVIDIA", 300, lambda body: b"safety screening" in body.lower())
+        except HTTPError as exc:
+            message = _nvidia_error_message(exc.body)
+            # Retries cannot fix a failed image safety screening, so _send gives up on it at once.
+            safety_outage = "safety screening" in message.lower()
+            detail = f" NVIDIA says: {message}" if message else ""
+            if safety_outage:
+                raise ImageInputUnavailable(
+                    f"NVIDIA request failed (HTTP {exc.code}).{detail} NVIDIA's image safety screening is down, "
+                    "so requests with frames are rejected. Retry vision mode later, use --mode llm, "
+                    "or use another provider. Extracted frames remain saved."
                 ) from exc
-            except (URLError, TimeoutError, OSError) as exc:
-                raise ClarityError("Could not reach the NVIDIA LLM service. Transcript is saved; retry later.") from exc
-            except ValueError as exc:
-                raise ClarityError("The NVIDIA LLM service returned invalid JSON.") from exc
+            raise ClarityError(
+                f"NVIDIA request failed (HTTP {exc.code}).{detail} "
+                "Check the API key, model access, quota, and service status."
+            ) from exc
+        except (HTTPException, OSError) as exc:
+            raise ClarityError("Could not reach the NVIDIA LLM service. Transcript is saved; retry later.") from exc
+        except ValueError as exc:
+            raise ClarityError("The NVIDIA LLM service returned invalid JSON.") from exc
         usage = data.get("usage") if isinstance(data, dict) else None
         if isinstance(usage, dict):
             _add_usage(self.usage, usage.get("prompt_tokens"), usage.get("completion_tokens"))
@@ -353,16 +411,12 @@ class NvidiaLLM:
 NVIDIALLM = NvidiaLLM
 
 
-def _nvidia_error_message(exc: HTTPError) -> str:
+def _nvidia_error_message(raw: bytes) -> str:
     """Return the error text from an NVIDIA error response, or "" if there is none."""
-    try:
-        raw = exc.read()
-    except (OSError, AttributeError):
-        return ""
     try:
         data = json.loads(raw)
     except (ValueError, TypeError):
-        return raw.decode("utf-8", "replace").strip()[:300] if isinstance(raw, bytes) else ""
+        return raw.decode("utf-8", "replace").strip()[:300]
     error = data.get("error") if isinstance(data, dict) else None
     message = error.get("message") if isinstance(error, dict) else error
     if not isinstance(message, str) and isinstance(data, dict):
@@ -414,39 +468,32 @@ class GeminiLLM:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         request = Request(url, data=payload,
                           headers={"x-goog-api-key": self.api_key, "Content-Type": "application/json"})
-        for attempt in range(3):
+        try:
+            data = self.last_response = _send(request, "Gemini", 600)
+        except HTTPError as exc:
+            detail = ""
             try:
-                with urlopen(request, timeout=600) as response:
-                    data = self.last_response = json.load(response)
-                break
-            except HTTPError as exc:
-                if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
-                    time.sleep(2 ** attempt)
-                    continue
-                detail = ""
-                try:
-                    error_data = json.load(exc)
-                    message = error_data.get("error", {}).get("message")
-                    if isinstance(message, str):
-                        detail = f" {message}"
-                except (ValueError, OSError):
-                    pass
-                if exc.code == 400 and thinking and "thinking" in detail.lower():
-                    self.thinking_adjustable = False  # This model has no such setting, so use its default.
-                    return self._request(instructions, parts)
-                if exc.code == 404:
-                    raise ClarityError(
-                        f"Gemini model '{self.model}' was not found or is unavailable for this API key.{detail} "
-                        "Use a model returned by the Gemini models list that supports generateContent and image input."
-                    ) from exc
+                message = json.loads(exc.body).get("error", {}).get("message")
+                if isinstance(message, str):
+                    detail = f" {message}"
+            except (ValueError, AttributeError):
+                pass
+            if exc.code == 400 and thinking and "thinking" in detail.lower():
+                self.thinking_adjustable = False  # This model has no such setting, so use its default.
+                return self._request(instructions, parts)
+            if exc.code == 404:
                 raise ClarityError(
-                    f"Gemini request failed (HTTP {exc.code}).{detail} "
-                    "Check the API key, model access, quota, and service status."
+                    f"Gemini model '{self.model}' was not found or is unavailable for this API key.{detail} "
+                    "Use a model returned by the Gemini models list that supports generateContent and image input."
                 ) from exc
-            except (URLError, TimeoutError, OSError) as exc:
-                raise ClarityError("Could not reach the Gemini service. Transcript is saved; retry later.") from exc
-            except ValueError as exc:
-                raise ClarityError("The Gemini service returned invalid JSON.") from exc
+            raise ClarityError(
+                f"Gemini request failed (HTTP {exc.code}).{detail} "
+                "Check the API key, model access, quota, and service status."
+            ) from exc
+        except (HTTPException, OSError) as exc:
+            raise ClarityError("Could not reach the Gemini service. Transcript is saved; retry later.") from exc
+        except ValueError as exc:
+            raise ClarityError("The Gemini service returned invalid JSON.") from exc
         usage = data.get("usageMetadata") if isinstance(data, dict) else None
         if isinstance(usage, dict):
             image_tokens = sum(item.get("tokenCount", 0) for item in usage.get("promptTokensDetails", [])
@@ -509,70 +556,69 @@ class OllamaLLM:
         }).encode()
         request = Request(self.host + "/api/chat", data=payload,
                           headers={"Content-Type": "application/json"})
-        for attempt in range(3):
-            try:
-                with urlopen(request, timeout=600) as response:
-                    parts, thinking = [], []
-                    complete = False
-                    for line in response:
-                        if not line.strip():
-                            continue
-                        data = json.loads(line)
-                        if not isinstance(data, dict):
-                            raise ClarityError("Ollama returned an invalid streaming response.")
-                        if isinstance(data.get("error"), str):
-                            raise ClarityError(f"Ollama request failed: {data['error'][:500]}")
-                        response_message = data.get("message")
-                        if isinstance(response_message, dict):
-                            text_part = response_message.get("content")
-                            if isinstance(text_part, str):
-                                parts.append(text_part)
-                            if isinstance(response_message.get("thinking"), str):
-                                thinking.append(response_message["thinking"])
-                        # The stream arrives in pieces, so keep the latest one with all the text so far.
-                        self.last_response = {**data, "message": {"content": parts, "thinking": thinking}}
-                        if data.get("done") is True:
-                            complete = True
-                            _add_usage(self.usage, data.get("prompt_eval_count"), data.get("eval_count"))
-                    if not complete:
-                        raise ClarityError("The Ollama response was incomplete. No partial summary was accepted.")
-                    data = {"message": {"content": "".join(parts)}, "done": True}
-                break
-            except HTTPError as exc:
-                if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
-                    time.sleep(2 ** attempt)
+
+        def read(response):
+            parts, thinking = [], []
+            complete = False
+            for line in response:
+                if not line.strip():
                     continue
-                try:
-                    error_data = json.loads(exc.read())
-                except (OSError, ValueError):
-                    error_data = {}
-                detail = error_data.get("error") if isinstance(error_data, dict) else None
-                message = f"Ollama request failed (HTTP {exc.code})."
-                if isinstance(detail, str) and detail.strip():
-                    message += f" Ollama: {detail.strip()[:500]}"
-                else:
-                    message += " Check that Ollama is running and the model is available."
-                raise ClarityError(message) from exc
-            except (URLError, TimeoutError, OSError) as exc:
-                reason = getattr(exc, "reason", exc)
-                detail = str(reason).strip()
-                message = "Could not reach Ollama"
-                if detail:
-                    message += f" ({detail[:300]})"
-                if "timed out" in detail.lower() or "timeout" in detail.lower():
-                    message += (
-                        ". Ollama did not return data within 10 minutes. Check whether the model is still "
-                        "loading or the machine is under memory pressure; try a smaller model or --chunk-size "
-                        "6000. The transcript is saved."
-                    )
-                else:
-                    message += (
-                        ". Check that Ollama is running and responsive; restart it if it stopped while loading "
-                        "the model. The transcript is saved."
-                    )
-                raise ClarityError(message) from exc
-            except ValueError as exc:
-                raise ClarityError("Ollama returned invalid JSON.") from exc
+                data = json.loads(line)
+                if not isinstance(data, dict):
+                    raise ClarityError("Ollama returned an invalid streaming response.")
+                if isinstance(data.get("error"), str):
+                    raise ClarityError(f"Ollama request failed: {data['error'][:500]}")
+                response_message = data.get("message")
+                if isinstance(response_message, dict):
+                    text_part = response_message.get("content")
+                    if isinstance(text_part, str):
+                        parts.append(text_part)
+                    if isinstance(response_message.get("thinking"), str):
+                        thinking.append(response_message["thinking"])
+                # The stream arrives in pieces, so keep the latest one with all the text so far.
+                self.last_response = {**data, "message": {"content": parts, "thinking": thinking}}
+                if data.get("done") is True:
+                    complete = True
+                    _add_usage(self.usage, data.get("prompt_eval_count"), data.get("eval_count"))
+            if not complete:
+                raise ClarityError("The Ollama response was incomplete. No partial summary was accepted.")
+            return {"message": {"content": "".join(parts)}, "done": True}
+
+        try:
+            # Ollama runs on this machine, so a refused connection means it is stopped, not briefly unavailable.
+            data = _send(request, "Ollama", 600, read=read, delays=(1, 2), reconnect=False)
+        except HTTPError as exc:
+            try:
+                error_data = json.loads(exc.body)
+            except ValueError:
+                error_data = {}
+            detail = error_data.get("error") if isinstance(error_data, dict) else None
+            message = f"Ollama request failed (HTTP {exc.code})."
+            if isinstance(detail, str) and detail.strip():
+                message += f" Ollama: {detail.strip()[:500]}"
+            else:
+                message += " Check that Ollama is running and the model is available."
+            raise ClarityError(message) from exc
+        except (HTTPException, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            detail = str(reason).strip()
+            message = "Could not reach Ollama"
+            if detail:
+                message += f" ({detail[:300]})"
+            if "timed out" in detail.lower() or "timeout" in detail.lower():
+                message += (
+                    ". Ollama did not return data within 10 minutes. Check whether the model is still "
+                    "loading or the machine is under memory pressure; try a smaller model or --chunk-size "
+                    "6000. The transcript is saved."
+                )
+            else:
+                message += (
+                    ". Check that Ollama is running and responsive; restart it if it stopped while loading "
+                    "the model. The transcript is saved."
+                )
+            raise ClarityError(message) from exc
+        except ValueError as exc:
+            raise ClarityError("Ollama returned invalid JSON.") from exc
         if not isinstance(data, dict) or data.get("done") is False:
             raise ClarityError("The Ollama response was incomplete. No partial summary was accepted.")
         response_message = data.get("message")
@@ -869,29 +915,74 @@ def apply_check(markdown: str, reply: str, start: float, end: float) -> tuple[st
     return "\n".join(result), len(corrected), sum(map(len, added.values()))
 
 
-def check_part(markdown: str, llm, output_language: str, captions: str, start: float, end: float) -> str:
-    """Ask the model to compare one part with its captions. The notes are kept as they are if this fails."""
+class PartStore:
+    """Keeps finished parts on disk, so a rerun after a failure does not pay for them again.
+
+    A part is reused only if its provider, model, prompt, captions and frames are all unchanged.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.incomplete = False  # Set when a check or the recap failed, so that a rerun can retry just that.
+        try:
+            parts = json.loads(path.read_text(encoding="utf-8"))["parts"]
+            self.parts = {key: part for key, part in parts.items()
+                          if isinstance(part["markdown"], str) and isinstance(part["checked"], bool)}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            self.parts = {}  # Nothing saved, or not readable: write every part again.
+
+    @staticmethod
+    def key(*request) -> str:
+        return hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def save(self, key: str, label: str, markdown: str, checked: bool) -> None:
+        self.parts[key] = {"part": label, "checked": checked, "markdown": markdown}
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps({"parts": self.parts}, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary, self.path)  # A crash while writing cannot damage the parts saved earlier.
+        except OSError as exc:
+            print(f"Warning: could not save this part for a later rerun: {exc}", file=sys.stderr)
+
+    def finish(self) -> None:
+        """Remove the saved parts once the summary is written, so that the next run writes fresh notes."""
+        if self.incomplete:
+            print("Some steps failed. Run the same command again to retry only those.", file=sys.stderr)
+            return
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"Warning: could not remove {self.path}; the next run will reuse its parts: {exc}", file=sys.stderr)
+
+
+def check_part(markdown: str, llm, output_language: str, captions: str, start: float, end: float) -> tuple[str, bool]:
+    """Ask the model to compare one part with its captions. Returns the notes, unchanged if this fails, and success."""
     lines = markdown.splitlines()
     allowed = _checkable_lines(lines)
     numbered = "\n".join(f"{index + 1}| {line}" if index in allowed else line for index, line in enumerate(lines))
+    checked = False
     llm.low_thinking = True  # Otherwise Gemini spends far more on thinking here than on writing the notes.
     try:
         reply = llm.generate(CHECK_INSTRUCTIONS.format(language=output_language),
                              json.dumps({"captions": captions, "notes": numbered}, ensure_ascii=False))
         markdown, corrected, added = apply_check(markdown, reply, start, end)
+        checked = True
         print(f"  Check: {corrected} points corrected, {added} added.", file=sys.stderr)
     except ClarityError as exc:
         print(f"Warning: this part was not checked: {exc}", file=sys.stderr)
     finally:
         llm.low_thinking = False
-    return markdown
+    return markdown, checked
 
 
 def write_in_parts(transcript: Transcript, llm, output_language: str, minutes: float, instructions: str, send,
-                   length: float = 0, check: bool = True) -> str:
+                   length: float = 0, check: bool = True, store: PartStore | None = None,
+                   evidence=lambda start, end: None) -> str:
     """Write the notes one stretch of video at a time, because a single response condenses long videos.
 
     send(instructions, material, start, end) makes the call for one part and returns its Markdown.
+    evidence(start, end) identifies what send adds to the material, so that store notices when it changes.
     """
     segments = transcript.segments
     length = max([length] + [segment.start + 0.001 for segment in segments[-1:]])
@@ -903,19 +994,37 @@ def write_in_parts(transcript: Transcript, llm, output_language: str, minutes: f
         end = length * (index + 1) / count if index + 1 < count else math.inf
         rows = [row for row in segments if start <= row.start < end]
         label = f"{timestamp(start)}-{timestamp(min(end, length))}"
-        print(f"Writing notes for part {index + 1} of {count} ({label})...", file=sys.stderr)
-        llm.step = f"notes part {index + 1} of {count} ({label})"
-        text = send(instructions + coverage_target(rows, 12), {
+        name = f"part {index + 1} of {count} ({label})"
+        prompt = instructions + coverage_target(rows, 12)
+        material = {
             "part": f"{index + 1} of {count}, covering {label}",
             "sections_already_written": list(sections),
             "context_before": captions(row for row in segments if start - 30 <= row.start < start),
             "captions": captions(rows) or "No captions for this part. Do not invent spoken claims.",
             "context_after": captions(row for row in segments if end <= row.start < end + 15),
-        }, start, end)
-        text = re.sub(r"\A\s*#\s[^\n]*\n", "", text).strip()  # The title is written once, below.
-        if check and rows:
-            llm.step = f"check part {index + 1} of {count} ({label})"
-            text = check_part(text, llm, output_language, captions(rows), start, min(end, length))
+        }
+        key = saved = None
+        if store:
+            key = store.key(getattr(llm, "provider", None), getattr(llm, "model", None), prompt, material,
+                            evidence(start, end))
+            saved = store.parts.get(key)
+        if saved:
+            print(f"Reusing saved notes for {name}.", file=sys.stderr)
+            text, checked = saved["markdown"], saved["checked"]
+        else:
+            print(f"Writing notes for {name}...", file=sys.stderr)
+            llm.step = f"notes {name}"
+            text = send(prompt, material, start, end)
+            text, checked = re.sub(r"\A\s*#\s[^\n]*\n", "", text).strip(), False  # The title is written once, below.
+            if store:  # Saved before the check too, so an interrupted check does not lose the notes.
+                store.save(key, label, text, False)
+        if check and rows and not checked:
+            llm.step = f"check {name}"
+            text, checked = check_part(text, llm, output_language, captions(rows), start, min(end, length))
+            if store and checked:
+                store.save(key, label, text, True)
+            elif store:
+                store.incomplete = True
         sections += re.findall(r"(?m)^##\s+(.+)$", text)
         written.append(text)
     body = "\n\n".join(written)
@@ -931,17 +1040,19 @@ def write_in_parts(transcript: Transcript, llm, output_language: str, minutes: f
     except ClarityError as exc:  # The notes themselves are complete, so keep them.
         print(f"Warning: the title and recap could not be written: {exc}", file=sys.stderr)
         framing = "# Learning notes"
+        if store:
+            store.incomplete = True
     opening, heading, recap = framing.strip().partition("\n## ")
     return f"{opening.strip()}\n\n{body}" + (f"\n\n## {recap.strip()}" if heading else "")
 
 
 def llm_summary_in_parts(transcript: Transcript, llm, output_language: str = "English", minutes: float = 8,
-                         check: bool = True) -> str:
+                         check: bool = True, store: PartStore | None = None) -> str:
     instructions = (GROUNDING + PART_STYLE.format(language=output_language) + BEYOND_VIDEO
                     + "Do not include external URLs. ")
     notes = write_in_parts(transcript, llm, output_language, minutes, instructions,
                            lambda text, material, start, end: llm.generate(text, json.dumps(material, ensure_ascii=False)),
-                           check=check)
+                           check=check, store=store)
     return link_timestamps(notes, transcript.video_id)
 
 

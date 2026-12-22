@@ -235,6 +235,8 @@ beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini
 
 Each frame is sent once, so image tokens stay the same, but output tokens rise with the level of detail. Smaller parts give more detail and more calls. It works with every provider and with `--mode llm`.
 
+Each part is saved to `VIDEO_ID.parts.json` as soon as it is written. If a run fails or you stop it, run the same command again: finished parts are reused without another call, and only the missing steps are sent. A part is written again if its provider, model, prompt, captions or frames changed. The file is removed once the summary is complete, so the next run writes fresh notes. The token usage shown after a resumed run covers only that run.
+
 If a Gemma model returns HTTP 404, it is not available for that API key or endpoint. List the models available to your key before selecting one:
 
 ```powershell
@@ -258,7 +260,9 @@ The notes follow the video from beginning to end. Each section opens with its ma
 
 In LLM and vision modes, every raw provider response is appended to `VIDEO_ID.llm-calls.jsonl` in the output directory, one JSON object per call. Each line also records the time, provider, model, step, frame timestamps, duration, token counts and any error, so failed runs can be inspected too. Reruns add to the file; delete it when you no longer need the history. API keys, prompts and images are not recorded.
 
-LLM mode sends caption text and intermediate notes to the selected provider. Remote APIs may incur charges; local Ollama usage depends on your machine. The default limit is 40 logical requests per video; each request may retry twice on rate limits or transient server errors. This is a request limit, not a currency budget. The tool does not read `.env` files automatically.
+LLM mode sends caption text and intermediate notes to the selected provider. Remote APIs may incur charges; local Ollama usage depends on your machine. The default limit is 40 logical requests per video; each request may be retried up to four times. This is a request limit, not a currency budget. The tool does not read `.env` files automatically.
+
+Rate limits, temporary server errors and dropped connections are retried after about 5, 10, 20 and 40 seconds, or after the wait the provider asks for, up to two minutes. The tool stops at once when waiting would not help: a used-up daily quota or credit, an invalid key or model, or a longer requested wait. It also does not resend a request that timed out waiting for an answer, because the provider may still charge for it. A connection that drops partway may still be charged by the provider. Local Ollama requests are retried twice, after 1 and 2 seconds, for server errors only.
 
 ## More examples
 

@@ -2,13 +2,14 @@ import io
 import json
 import os
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from beyond_the_video.cli import main
 from beyond_the_video.core import ClarityError, ImageInputUnavailable, OpenAILLM, Segment, Transcript, save_summary
-from beyond_the_video.vision import (SELECTION, analyze_video, analyze_video_single_call, extract_frames, load_existing_frames, place_snapshots,
+from beyond_the_video.vision import (SELECTION, analyze_video, analyze_video_in_parts, analyze_video_single_call, download_video, extract_frames, load_existing_frames, place_snapshots,
                                   prepare_frames, reduce_visual_notes, sample_times)
 
 try:
@@ -274,6 +275,40 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(summary["visual_analysis"]["analyzed_frame_count"], 9)
         self.assertNotIn("visual_notes_file", summary["visual_analysis"])
 
+    def test_parts_cover_every_caption_and_frame_exactly_once(self):
+        class PartLLM(FakeVisionLLM):
+            def generate_images(self, instructions, material, images):
+                super().generate_images(instructions, material, images)
+                number = len(self.image_batches)
+                return f"# Extra title\n\n## Topic {number}\n\nIdea. [0:10]\n\n1. Point {number}. [0:10]"
+
+            def generate(self, instructions, material):
+                super().generate(instructions, material)
+                return "# Queues\n\nAn overview.\n\n## Recap\n\n1. Remember."
+
+        frames = [{"timestamp": i * 100.0, "file": f"{i}.jpg"} for i in range(15)]
+        manifest = {"frames": frames, "sampling_notice": "Sampled.", "skipped_timestamps": []}
+        segments = [Segment(f"Sentence {index}.", index * 10) for index in range(150)]
+        llm = PartLLM()
+        with tempfile.TemporaryDirectory() as folder, patch("sys.stderr", new_callable=io.StringIO):
+            for index in range(15):
+                (Path(folder) / f"{index}.jpg").write_bytes(b"jpeg")
+            summary, metadata = analyze_video_in_parts(Transcript("abcdefghijk", "en", "test", segments), manifest,
+                                                       Path(folder), llm, minutes=8)
+        materials = [json.loads(material) for _, material, _ in llm.image_batches]
+        self.assertEqual(len(materials), 3)
+        sent = "".join(material["captions"] for material in materials).splitlines()
+        self.assertEqual([line.split("] ")[1] for line in sent], [segment.text for segment in segments])
+        self.assertEqual([seconds for *_, images in llm.image_batches for seconds, _ in images],
+                         [frame["timestamp"] for frame in frames])
+        self.assertEqual(materials[2]["sections_already_written"], ["Topic 1", "Topic 2"])
+        self.assertEqual(len(llm.text_inputs), 1)
+        self.assertTrue(summary.startswith("# Queues\n\nAn overview.\n\n## Topic 1"))
+        self.assertNotIn("Extra title", summary)
+        self.assertLess(summary.index("## Topic 3"), summary.index("## Recap"))
+        self.assertIn("Point 3. [0:10](https://youtu.be/abcdefghijk?t=10)", summary)
+        self.assertEqual(metadata["analyzed_frame_count"], 15)
+
     def test_single_call_rejects_oversized_requests_before_sending(self):
         manifest = {"frames": [{"timestamp": 0, "file": "0.jpg"}], "sampling_notice": "Sampled.", "skipped_timestamps": []}
         llm = FakeVisionLLM()
@@ -304,11 +339,77 @@ class VisionTests(unittest.TestCase):
         for options in [["--extract-only"], ["--mode", "vision", "--no-captions", "--transcript", "x.json"],
                         ["--mode", "vision", "--extract-only", "--frame-interval", "nan"],
                         ["--single-call", "--provider", "gemini"],
+                        ["--part-minutes", "8"],
+                        ["--part-minutes", "0", "--mode", "vision"],
+                        ["--part-minutes", "8", "--single-call", "--mode", "vision", "--provider", "gemini"],
                         ["--single-call", "--mode", "vision", "--provider", "ollama", "--model", "x"],
                         ["--single-call", "--mode", "vision", "--provider", "gemini", "--extract-only"]]:
             with self.subTest(options=options), patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as caught:
                 main(["abcdefghijk"] + options)
             self.assertEqual(caught.exception.code, 2)
+
+
+class DownloadTests(unittest.TestCase):
+    """Uses a stand-in for yt-dlp so that no network or video dependency is needed."""
+
+    def download(self, *outcomes, max_mb=500):
+        class ExtractorError(Exception):
+            pass
+
+        class DownloadError(Exception):
+            def __init__(self, message, cause=None):
+                super().__init__(message)
+                self.exc_info = (type(cause), cause, None) if cause else None
+
+        self.attempts = attempts = []
+
+        class YoutubeDL:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def prepare_filename(self, info):
+                return self.options["outtmpl"].replace("%(ext)s", "mp4")
+
+            def extract_info(self, url, download):
+                outcome = outcomes[min(len(attempts), len(outcomes) - 1)]
+                attempts.append(self.options)
+                if outcome == "private":
+                    raise DownloadError("ERROR: Private video", ExtractorError())
+                if outcome == "missing format":
+                    raise DownloadError("ERROR: Requested format is not available", ExtractorError())
+                if isinstance(outcome, str):
+                    raise DownloadError("ERROR: " + outcome)
+                Path(self.prepare_filename({})).write_bytes(outcome)
+                return {"id": "x"}
+
+        modules = {"yt_dlp": types.SimpleNamespace(YoutubeDL=YoutubeDL),
+                   "yt_dlp.utils": types.SimpleNamespace(DownloadError=DownloadError, ExtractorError=ExtractorError)}
+        with tempfile.TemporaryDirectory() as folder, patch.dict("sys.modules", modules), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            return download_video("abcdefghijk", Path(folder), max_mb).name
+
+    def test_blocked_formats_fall_back_to_another_format_and_file(self):
+        self.assertEqual(self.download("HTTP Error 403: Forbidden", "missing format", b"video"), "video-2.mp4")
+        self.assertEqual(len({options["format"] for options in self.attempts}), 3)
+
+    def test_oversized_download_tries_a_smaller_format(self):
+        self.assertEqual(self.download(b"x" * (1024 * 1024 + 1), b"video", max_mb=1), "video-1.mp4")
+
+    def test_failure_reports_the_real_reason(self):
+        with self.assertRaisesRegex(ClarityError, "403: Forbidden"):
+            self.download("HTTP Error 403: Forbidden")
+        self.assertGreater(len(self.attempts), 1)
+
+    def test_unavailable_video_is_not_retried(self):
+        with self.assertRaisesRegex(ClarityError, "Private video"):
+            self.download("private")
+        self.assertEqual(len(self.attempts), 1)
 
 
 @unittest.skipIf(cv2 is None, "Install .[vision] to run real video extraction tests")

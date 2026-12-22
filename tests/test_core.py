@@ -8,8 +8,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from beyond_the_video.cli import main
-from beyond_the_video.core import (ClarityError, GeminiLLM, ImageInputUnavailable, NvidiaLLM, OllamaLLM, OpenAILLM, Segment, Transcript,
-    basic_summary, chunk_transcript, clean_segments, format_usage, llm_summary,
+from beyond_the_video.core import (ClarityError, GeminiLLM, ImageInputUnavailable, NvidiaLLM, OllamaLLM, OpenAILLM, RecordedLLM, link_timestamps, Segment, Transcript,
+    basic_summary, chunk_transcript, clean_segments, format_usage, llm_summary, llm_summary_in_parts,
     load_transcript, save_summary, save_transcript, timestamp, video_id)
 
 ID = "NuWRAiYnjxw"
@@ -321,6 +321,96 @@ class VideoTests(unittest.TestCase):
         sent = json.loads(urlopen.call_args.args[0].data)["contents"][0]["parts"][0]["text"]
         self.assertIn("Sentence 0 ", sent)
         self.assertIn("Sentence 899 ", sent)
+
+    def test_cli_saves_raw_llm_responses_across_runs(self):
+        response = {"candidates": [{"content": {"parts": [{"text": " Notes \u2713 "}]}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 3}}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "input.json"
+            path.write_text(json.dumps([{"text": "A queue processes work in order.", "start": 1}]))
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "secret-key"}), \
+                    patch("beyond_the_video.core.urlopen") as urlopen, \
+                    patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+                for _ in range(2):
+                    urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
+                    self.assertEqual(main([ID, "--transcript", str(path), "--output", folder, "--provider", "gemini",
+                                           "--model", "gemini-test", "--mode", "llm"]), 0)
+            text = (Path(folder) / f"{ID}.llm-calls.jsonl").read_text(encoding="utf-8")
+        entries = [json.loads(line) for line in text.splitlines()]
+        self.assertEqual(len(entries), 2)  # A rerun adds to the log instead of replacing it.
+        self.assertEqual(entries[0]["raw_response"], response)
+        self.assertEqual((entries[1]["step"], entries[1]["error"]), ("final notes", None))
+        self.assertEqual((entries[1]["tokens"]["input_tokens"], entries[1]["tokens"]["output_tokens"]), (12, 3))
+        self.assertNotIn("secret-key", text)
+
+    @patch("beyond_the_video.core.urlopen")
+    def test_raw_response_is_saved_when_the_client_rejects_it(self, urlopen):
+        response = {"status": "incomplete", "output": [], "usage": {"input_tokens": 9, "output_tokens": 4}}
+        urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "calls.jsonl"
+            llm = RecordedLLM(OpenAILLM("test-key", "test", 1), path, "openai")
+            for _ in range(2):  # The second call is refused locally, so there is nothing to record.
+                with self.assertRaises(ClarityError):
+                    llm.generate("instructions", "transcript")
+            entries = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["raw_response"], response)
+        self.assertIn("incomplete", entries[0]["error"])
+        self.assertEqual(entries[0]["tokens"]["input_tokens"], 9)
+
+    @patch("beyond_the_video.core.urlopen")
+    def test_streamed_ollama_response_is_saved_whole(self, urlopen):
+        lines = [{"done": False, "message": {"content": "Clear "}},
+                 {"done": True, "done_reason": "stop", "message": {"content": "notes"}, "eval_count": 2}]
+        urlopen.return_value.__enter__.return_value = io.StringIO("\n".join(map(json.dumps, lines)))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "calls.jsonl"
+            self.assertEqual(RecordedLLM(OllamaLLM("test"), path, "ollama").generate("i", "m"), "Clear notes")
+            entry = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(entry["raw_response"]["message"]["content"], "Clear notes")
+        self.assertEqual(entry["raw_response"]["done_reason"], "stop")
+
+    def test_bare_timestamps_become_links_except_in_code(self):
+        self.assertEqual(link_timestamps("1. A point. [2:25]\n2. Two. [1:02:03, 0:05]", ID),
+                         f"1. A point. [2:25](https://youtu.be/{ID}?t=145)\n"
+                         f"2. Two. [1:02:03](https://youtu.be/{ID}?t=3723), [0:05](https://youtu.be/{ID}?t=5)")
+        for text in ("```python\nx = [1:10]\n```", "Use `[1:10]`.", "Slice x[1:10].", "[2:25](https://youtu.be/x?t=145)",
+                     "![1:10](f/1.jpg)"):
+            self.assertEqual(link_timestamps(text, ID), text)
+
+    def test_notes_request_every_point_in_the_timestamped_format(self):
+        class FakeLLM:
+            def generate(self, instructions, material):
+                self.instructions = instructions
+                return "Main idea. [0:00]\n\n1. A point. [2:25]"
+
+        llm = FakeLLM()
+        notes = llm_summary(Transcript(ID, "en", "test", [Segment("Hi", 0), Segment("Bye", 1500)]), llm)
+        self.assertIn("roughly 100 numbered points", llm.instructions)
+        self.assertIn(f"1. A point. [2:25](https://youtu.be/{ID}?t=145)", notes)
+
+    def test_parts_survive_a_failed_recap(self):
+        class FakeLLM:
+            def generate(self, instructions, material):
+                if "exactly three things" in instructions:
+                    raise ClarityError("Quota exceeded")
+                return "## Topic\n\n1. A point. [0:05]"
+
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            notes = llm_summary_in_parts(Transcript(ID, "en", "test", [Segment("Hi", 0), Segment("Bye", 1000)]),
+                                         FakeLLM())
+        self.assertEqual(notes.count("1. A point."), 2)
+        self.assertIn("Quota exceeded", stderr.getvalue())
+
+    def test_unwritable_log_does_not_lose_the_response(self):
+        class FakeLLM:
+            def generate(self, instructions, material):
+                return "Notes"
+
+        with tempfile.TemporaryDirectory() as folder, patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(RecordedLLM(FakeLLM(), Path(folder), "test").generate("i", "m"), "Notes")
+        self.assertIn("could not save the raw LLM response", stderr.getvalue())
 
     def test_nvidia_cli_defaults_to_nemotron_model(self):
         class FakeLLM:

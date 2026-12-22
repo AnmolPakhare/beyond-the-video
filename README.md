@@ -227,6 +227,14 @@ beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini
 
 This uses fewer requests and skips the intermediate notes, so no `.visual-notes.json` is written. Each frame is still sent once, so image tokens stay about the same. With many frames in one request, the model may overlook small details, and a failed request leaves no partial notes. Requests over about 19 MB are refused before sending; lower `--max-frames` if that happens. The option also works with `--mode llm`, but only with the Gemini provider.
 
+Even in one large request, models tend to condense long videos. For the most complete notes, use `--part-minutes 8` instead. It splits the video into parts of about 8 minutes and writes each part from its own full captions and frames, then makes one small call for the title, overview and recap:
+
+```powershell
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini --model gemini-2.5-flash --mode vision --part-minutes 8 --output results\gemini-parts
+```
+
+Each frame is sent once, so image tokens stay the same, but output tokens rise with the level of detail. Smaller parts give more detail and more calls. It works with every provider and with `--mode llm`.
+
 If a Gemma model returns HTTP 404, it is not available for that API key or endpoint. List the models available to your key before selecting one:
 
 ```powershell
@@ -246,7 +254,9 @@ export OPENAI_MODEL='YOUR_MODEL_ID'
 beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --mode llm
 ```
 
-The structure of the notes follows the kind of video: steps for a tutorial, connected ideas for a lecture, and so on. The model may also add prerequisites, intuition, worked examples or corrections from its own knowledge, always in a separate **Beyond the video** box. Prompts require it to keep these apart from what the video said or showed. This is a prompting safeguard, not a factuality guarantee; verify important claims against the timestamped source.
+The notes follow the video from beginning to end. Each section opens with its main idea, followed by numbered points that each end with a linked timestamp. The prompt asks for every claim, example, number and caveat, at roughly one point per 15 seconds of speech when the full captions fit in one request. Otherwise long captions are condensed first, which loses some detail. For the most complete notes, use `--part-minutes 8`. The model may also add prerequisites, intuition, worked examples or corrections from its own knowledge, always in a separate **Beyond the video** box. Prompts require it to keep these apart from what the video said or showed. This is a prompting safeguard, not a factuality guarantee; verify important claims against the timestamped source.
+
+In LLM and vision modes, every raw provider response is appended to `VIDEO_ID.llm-calls.jsonl` in the output directory, one JSON object per call. Each line also records the time, provider, model, step, frame timestamps, duration, token counts and any error, so failed runs can be inspected too. Reruns add to the file; delete it when you no longer need the history. API keys, prompts and images are not recorded.
 
 LLM mode sends caption text and intermediate notes to the selected provider. Remote APIs may incur charges; local Ollama usage depends on your machine. The default limit is 40 logical requests per video; each request may retry twice on rate limits or transient server errors. This is a request limit, not a currency budget. The tool does not read `.env` files automatically.
 

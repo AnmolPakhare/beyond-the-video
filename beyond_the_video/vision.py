@@ -10,8 +10,8 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from .core import (BEYOND_VIDEO, NOTE_STYLE, ClarityError, ImageInputUnavailable, Transcript, caption_notes,
-                   chunk_transcript, timestamp)
+from .core import (BEYOND_VIDEO, NOTE_STYLE, PART_STYLE, ClarityError, ImageInputUnavailable, Transcript, caption_notes,
+                   chunk_transcript, coverage_target, link_timestamps, timestamp, write_in_parts)
 from .scenes import choose_scenes, find_scenes
 
 
@@ -28,10 +28,20 @@ SELECTION = "content-1"  # Change this when frame selection changes, so frames s
 SNAPSHOT = re.compile(r"\[\[\s*snapshot\s+\[?((?:\d+:)?\d{1,2}:\d{2})\]?\s*(?:\|\s*(.*?))?\s*\]\](?!\])", re.IGNORECASE)
 
 
+# YouTube refuses individual formats at random (HTTP 403), so try others. Each attempt also requests fresh links.
+DOWNLOAD_FORMATS = (
+    "bestvideo[height<=1080][vcodec^=avc1]/best[height<=1080][ext=mp4]/bestvideo[height<=1080]/best[height<=1080]",
+    "bestvideo[height<=720][vcodec^=avc1]/best[height<=720]",
+    "bestvideo[height<=1080][vcodec!^=avc1]",
+    "bestvideo[height<=720][protocol^=m3u8]",
+    "bestvideo[height<=1080]/best[height<=1080]",
+)
+
+
 def download_video(identifier: str, destination: Path, max_mb: int = 500) -> Path:
     try:
         from yt_dlp import YoutubeDL
-        from yt_dlp.utils import DownloadError
+        from yt_dlp.utils import DownloadError, ExtractorError
     except ImportError as exc:
         raise ClarityError('Install video dependencies: python -m pip install -e ".[vision]"') from exc
     destination.mkdir(parents=True, exist_ok=True)
@@ -47,27 +57,40 @@ def download_video(identifier: str, destination: Path, max_mb: int = 500) -> Pat
         info = warning = error = debug
 
     options = {
-        "format": "bestvideo[height<=1080][vcodec^=avc1]/best[height<=1080][ext=mp4]/bestvideo[height<=1080]/best[height<=1080]",
-        "outtmpl": str(destination / "video.%(ext)s"), "noplaylist": True,
+        "noplaylist": True,
         "max_filesize": limit, "socket_timeout": 30, "retries": 2, "fragment_retries": 2,
-        "quiet": True, "no_warnings": True, "logger": QuietLogger(), "progress_hooks": [check_size],
+        "quiet": True, "no_warnings": True, "no_color": True, "logger": QuietLogger(), "progress_hooks": [check_size],
     }
     if shutil.which("node"):
         options["js_runtimes"] = {"node": {}}
-    try:
-        with YoutubeDL(options) as downloader:
-            info = downloader.extract_info(f"https://www.youtube.com/watch?v={identifier}", download=True)
-            if not info:
-                raise ClarityError("No downloadable video was returned.")
-            path = Path(downloader.prepare_filename(info))
-        if not path.is_file() or path.stat().st_size == 0 or path.stat().st_size > limit:
-            raise ClarityError("Video download was empty or exceeded --max-download-mb.")
-        return path
-    except DownloadError as exc:
-        raise ClarityError(
-            "Video download failed. YouTube may restrict downloads or require a supported JavaScript runtime. "
-            "Update yt-dlp, check the download size limit, or supply --video-file with a local copy."
-        ) from exc
+    reasons = []
+    for attempt, selector in enumerate(DOWNLOAD_FORMATS):
+        # Separate names stop yt-dlp from resuming one format with data from another.
+        attempt_options = {**options, "format": selector, "outtmpl": str(destination / f"video-{attempt}.%(ext)s")}
+        try:
+            with YoutubeDL(attempt_options) as downloader:
+                info = downloader.extract_info(f"https://www.youtube.com/watch?v={identifier}", download=True)
+                if not info:
+                    raise ClarityError("No downloadable video was returned.")
+                path = Path(downloader.prepare_filename(info))
+            if path.is_file() and 0 < path.stat().st_size <= limit:
+                return path
+            reason = "Video download was empty or exceeded --max-download-mb."
+        except DownloadError as exc:
+            reason = str(exc).removeprefix("ERROR: ").strip()[:300]
+            cause = exc.exc_info[1] if getattr(exc, "exc_info", None) else None
+            if isinstance(cause, ExtractorError) and "Requested format is not available" not in reason:
+                reasons.append(reason)
+                break  # The video itself is unavailable, so another format would not help.
+        if "Requested format is not available" not in reason:
+            reasons.append(reason)
+        if attempt + 1 < len(DOWNLOAD_FORMATS):
+            print("This video format could not be downloaded; trying another...", file=sys.stderr)
+    raise ClarityError(
+        f"Video download failed. Last reason: {reasons[-1] if reasons else 'no suitable format is available.'} "
+        "Retry later, update yt-dlp, install a JavaScript runtime such as Deno, check --max-download-mb, "
+        "or supply --video-file with a local copy."
+    )
 
 
 def sample_times(duration: float, interval: float, max_frames: int) -> list[float]:
@@ -213,6 +236,7 @@ def reduce_visual_notes(notes: list[str], llm) -> str:
                 current += part + "\n\n"
         if current:
             groups.append(current)
+        llm.step = "condense frame notes"
         notes = [llm.generate(VISUAL_GROUNDING + "Condense these visual observations to under 2500 characters. "
                               "Preserve every timestamp with its kind and title, diagram relationships, visible code "
                               "verbatim where it fits, and uncertainty.", group) for group in groups]
@@ -253,28 +277,26 @@ def place_snapshots(markdown: str, frames: list[dict]) -> str:
     return "\n".join(result)
 
 
-def _synthesis_instructions(identifier: str, output_language: str, sources: str) -> str:
-    return VISUAL_GROUNDING + NOTE_STYLE.format(language=output_language) + sources + (
+def _synthesis_instructions(output_language: str, sources: str, style: str = NOTE_STYLE) -> str:
+    return VISUAL_GROUNDING + style.format(language=output_language) + sources + (
         "The visuals are "
         "often where the real content is, so teach what they show even if it was never spoken: walk through code "
         "in fenced blocks with its language, and explain diagrams, charts, formulas and demonstrated steps. "
         "Copy on-screen code faithfully; explain unreadable parts instead of silently completing them. "
+        "Record what a visual shows as numbered points too, with the timestamp of its frame. "
         "Place snapshots from the video inside your explanation. To insert one, write on a line of its own, right "
         "after the paragraph or list item it illustrates: [[snapshot m:ss | caption saying what to notice in it]] "
         "with a timestamp copied exactly from available_snapshots. Insert every snapshot that shows code, a diagram, "
         "chart, formula, informative slide or demonstration step you explain, each at most once. Skip people "
         "talking, title cards, decoration, blank frames and near repeats. If none help, insert none. "
-    ) + BEYOND_VIDEO + (
-        f"Cite supplied timestamps as [m:ss](https://youtu.be/{identifier}?t=SECONDS). "
-        "Do not invent citations or use other external links."
-    )
+    ) + BEYOND_VIDEO + "Do not include external URLs. "
 
 
 def _finish_notes(synthesis: str, transcript: Transcript, manifest: dict, analyzed_frames: list[dict],
                   extra: dict) -> tuple[str, dict]:
     """Place the chosen snapshots, then add the frame index and metadata."""
     frames = manifest["frames"]
-    synthesis = place_snapshots(synthesis, analyzed_frames)
+    synthesis = link_timestamps(place_snapshots(synthesis, analyzed_frames), transcript.video_id)
     # Include a deterministic review index, independent of model-generated citations.
     index = ["\n\n## Sampled frames", "", manifest["sampling_notice"], ""]
     for frame in frames:
@@ -290,26 +312,52 @@ def _finish_notes(synthesis: str, transcript: Transcript, manifest: dict, analyz
            **extra}
 
 
+FRAME_SOURCES = (
+    "Use both sources: captions hold what was said, the attached video frames what was shown. Each frame follows "
+    "its timestamp. Inspect every frame closely before writing, including small labels, numbers, arrows, colors "
+    "and marks such as crosses or highlights, and connect it to what is said around that time. "
+)
+
+
+def _send_frames(llm, instructions: str, material: dict, frames: list[dict], output: Path, advice: str) -> str:
+    """Send the material and its frames in one request."""
+    text = json.dumps({**material, "available_snapshots": [_describe_snapshot(frame) for frame in frames]},
+                      ensure_ascii=False)
+    if not frames:
+        return llm.generate(instructions, text)
+    images = [(frame["timestamp"], output / frame["file"]) for frame in frames]
+    size = len(text.encode("utf-8")) + sum(4 * math.ceil(path.stat().st_size / 3) for _, path in images)
+    if size > MAX_SINGLE_CALL_BYTES:
+        raise ClarityError(f"{len(frames)} frames and the captions are too large for one request "
+                           f"({size / 1024 / 1024:.0f} MB). {advice}")
+    return llm.generate_images(instructions, text, images)
+
+
+def analyze_video_in_parts(transcript: Transcript, manifest: dict, output: Path, llm,
+                           output_language: str = "English", minutes: float = 8) -> tuple[str, dict]:
+    """Write the notes for each stretch of video from its own captions and frames."""
+    frames = manifest["frames"]
+
+    def send(instructions, material, start, end):
+        shown = [frame for frame in frames if start <= frame["timestamp"] < end]
+        return _send_frames(llm, instructions, material, shown, output, "Lower --max-frames or --part-minutes.")
+
+    notes = write_in_parts(transcript, llm, output_language, minutes,
+                           _synthesis_instructions(output_language, FRAME_SOURCES, PART_STYLE), send,
+                           max(frame["timestamp"] for frame in frames) + 0.001)
+    return _finish_notes(notes, transcript, manifest, frames, {"part_minutes": minutes})
+
+
 def analyze_video_single_call(transcript: Transcript, manifest: dict, output: Path, llm,
                               output_language: str = "English") -> tuple[str, dict]:
     """Send the full captions and every frame in one request, for models with a large input limit."""
     frames = manifest["frames"]
     captions = (chunk_transcript(transcript.segments, sys.maxsize)[0] if transcript.segments
                 else "No captions available. Do not invent spoken claims.")
-    material = json.dumps({"captions": captions,
-                           "available_snapshots": [_describe_snapshot(frame) for frame in frames]}, ensure_ascii=False)
-    images = [(frame["timestamp"], output / frame["file"]) for frame in frames]
-    size = len(material.encode("utf-8")) + sum(4 * math.ceil(path.stat().st_size / 3) for _, path in images)
-    if size > MAX_SINGLE_CALL_BYTES:
-        raise ClarityError(f"{len(frames)} frames and the captions are too large for one request "
-                           f"({size / 1024 / 1024:.0f} MB). Lower --max-frames or omit --single-call.")
-    sources = (
-        "Use both sources: captions hold what was said, the attached video frames what was shown. Each frame follows "
-        "its timestamp. Inspect every frame closely before writing, including small labels, numbers, arrows, colors "
-        "and marks such as crosses or highlights, and connect it to what is said around that time. "
-    )
-    synthesis = llm.generate_images(_synthesis_instructions(transcript.video_id, output_language, sources),
-                                    material, images)
+    llm.step = "final notes (single call)"
+    synthesis = _send_frames(
+        llm, _synthesis_instructions(output_language, FRAME_SOURCES) + coverage_target(transcript.segments),
+        {"captions": captions}, frames, output, "Lower --max-frames or omit --single-call.")
     return _finish_notes(synthesis, transcript, manifest, frames, {"single_call": True})
 
 
@@ -331,6 +379,7 @@ def analyze_video(transcript: Transcript, manifest: dict, output: Path, llm,
     )
     notes_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     image_error = None
+    llm.step = "describe frames"
     for offset in range(0, len(frames), 4):
         batch = frames[offset:offset + 4]
         images = [(frame["timestamp"], output / frame["file"]) for frame in batch]
@@ -361,7 +410,8 @@ def analyze_video(transcript: Transcript, manifest: dict, output: Path, llm,
     spoken_notes = caption_notes(transcript, llm, chunk_size) if transcript.segments else "No captions available. Do not invent spoken claims."
     analyzed_frames = [frame for batch in report["batches"] for frame in batch["frames"]]
     sources = "Use both sources: caption_notes hold what was said, visual_observations what was shown. "
-    synthesis = llm.generate(_synthesis_instructions(transcript.video_id, output_language, sources),
+    llm.step = "final notes"
+    synthesis = llm.generate(_synthesis_instructions(output_language, sources),
                              json.dumps({"caption_notes": spoken_notes, "visual_observations": visual_notes,
                    "available_snapshots": [_describe_snapshot(frame) for frame in analyzed_frames]}, ensure_ascii=False))
     return _finish_notes(synthesis, transcript, manifest, analyzed_frames, {

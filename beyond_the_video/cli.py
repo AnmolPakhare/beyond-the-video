@@ -5,8 +5,8 @@ import math
 import sys
 from pathlib import Path
 
-from .core import (ClarityError, GeminiLLM, format_usage, NvidiaLLM, OllamaLLM, OpenAILLM, Transcript, basic_summary, fetch_transcript,
-                   llm_summary, load_transcript, save_summary, save_transcript, video_id)
+from .core import (ClarityError, GeminiLLM, format_usage, NvidiaLLM, OllamaLLM, OpenAILLM, RecordedLLM, Transcript, basic_summary, fetch_transcript,
+                   llm_summary, llm_summary_in_parts, load_transcript, save_summary, save_transcript, video_id)
 
 
 def main(argv=None):
@@ -25,6 +25,9 @@ def main(argv=None):
     parser.add_argument("--max-calls", type=int, default=40, help="Maximum logical LLM calls per video (each may retry twice)")
     parser.add_argument("--single-call", action="store_true",
                         help="Send the captions and all frames in one request (llm/vision mode, Gemini only)")
+    parser.add_argument("--part-minutes", type=float,
+                        help="Write the notes in parts of about this many minutes, one call each, for the most "
+                             "complete notes (llm/vision mode; 8 is a good start)")
     parser.add_argument("--ollama-context", type=int, default=12288,
                         help="Ollama context window in tokens (default: 12288; larger values use more memory)")
     parser.add_argument("--video-file", type=Path, help="Local video instead of a download (vision mode, one video ID/URL)")
@@ -42,6 +45,11 @@ def main(argv=None):
         parser.error("--video-file, --extract-only, and --no-captions require --mode vision")
     if args.single_call and (args.mode not in ("llm", "vision") or args.provider != "gemini" or args.extract_only):
         parser.error("--single-call requires --provider gemini with --mode llm or vision, without --extract-only")
+    if args.part_minutes is not None:
+        if args.mode not in ("llm", "vision") or args.single_call or args.extract_only:
+            parser.error("--part-minutes requires --mode llm or vision, without --single-call or --extract-only")
+        if not math.isfinite(args.part_minutes) or args.part_minutes < 1:
+            parser.error("--part-minutes must be at least 1")
     if args.transcript and args.no_captions:
         parser.error("--transcript and --no-captions cannot be combined")
     if not math.isfinite(args.frame_interval) or args.frame_interval <= 0:
@@ -78,8 +86,6 @@ def main(argv=None):
         if args.provider == "nvidia":
             return NvidiaLLM(api_key, args.model, args.max_calls,
                              os.environ.get("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1")
-        if args.single_call:  # All thinking and notes share one response, so allow a longer one.
-            return GeminiLLM(api_key, args.model, args.max_calls, max_output_tokens=48000)
         llm_class = OpenAILLM if args.provider == "openai" else GeminiLLM
         return llm_class(api_key, args.model, args.max_calls)
 
@@ -106,7 +112,8 @@ def main(argv=None):
             visual_metadata = None
             llm = None
             if args.mode == "vision":
-                from .vision import analyze_video, analyze_video_single_call, load_existing_frames, prepare_frames
+                from .vision import (analyze_video, analyze_video_in_parts, analyze_video_single_call,
+                                     load_existing_frames, prepare_frames)
                 existing = load_existing_frames(identifier, args.output, args.frame_interval, args.max_frames)
                 if existing is not None:
                     manifest, manifest_path = existing
@@ -119,17 +126,23 @@ def main(argv=None):
                 if args.extract_only:
                     print(f"{manifest_path} (extraction only; no visual interpretation or summary generated)")
                     continue
-                llm = create_llm()
-                if args.single_call:
+                llm = RecordedLLM(create_llm(), args.output / f"{identifier}.llm-calls.jsonl", args.provider)
+                if args.part_minutes:
+                    summary, visual_metadata = analyze_video_in_parts(transcript, manifest, args.output, llm,
+                                                                      args.output_language, args.part_minutes)
+                elif args.single_call:
                     summary, visual_metadata = analyze_video_single_call(transcript, manifest, args.output, llm,
                                                                          args.output_language)
                 else:
                     summary, visual_metadata = analyze_video(transcript, manifest, args.output, llm,
                                                             args.output_language, args.chunk_size)
             elif args.mode == "llm":
-                llm = create_llm()
-                summary = llm_summary(transcript, llm, args.output_language,
-                                      sys.maxsize if args.single_call else args.chunk_size)
+                llm = RecordedLLM(create_llm(), args.output / f"{identifier}.llm-calls.jsonl", args.provider)
+                if args.part_minutes:
+                    summary = llm_summary_in_parts(transcript, llm, args.output_language, args.part_minutes)
+                else:
+                    summary = llm_summary(transcript, llm, args.output_language,
+                                          sys.maxsize if args.single_call else args.chunk_size)
             else:
                 summary = basic_summary(transcript)
             summary_path = save_summary(transcript, summary, args.mode, args.output,

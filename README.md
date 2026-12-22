@@ -227,7 +227,7 @@ beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini
 
 This uses fewer requests and skips the intermediate notes, so no `.visual-notes.json` is written. Each frame is still sent once, so image tokens stay about the same. With many frames in one request, the model may overlook small details, and a failed request leaves no partial notes. Requests over about 19 MB are refused before sending; lower `--max-frames` if that happens. The option also works with `--mode llm`, but only with the Gemini provider.
 
-Even in one large request, models tend to condense long videos. For the most complete notes, use `--part-minutes 8` instead. It splits the video into parts of about 8 minutes and writes each part from its own full captions and frames, then makes one small call for the title, overview and recap:
+Even in one large request, models tend to condense long videos. For the most complete notes, use `--part-minutes 8` instead. It splits the video into parts of about 8 minutes and writes each part from its own full captions and frames, then makes one small call for the title, overview and recap. After each part, a text-only call compares the notes with that part's captions, adds missing points and corrects misstatements; use `--no-check` to skip it. With Gemini, these checks request a low thinking level to keep their cost down:
 
 ```powershell
 beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini --model gemini-2.5-flash --mode vision --part-minutes 8 --output results\gemini-parts

@@ -334,7 +334,8 @@ def _send_frames(llm, instructions: str, material: dict, frames: list[dict], out
 
 
 def analyze_video_in_parts(transcript: Transcript, manifest: dict, output: Path, llm,
-                           output_language: str = "English", minutes: float = 8) -> tuple[str, dict]:
+                           output_language: str = "English", minutes: float = 8,
+                           check: bool = True) -> tuple[str, dict]:
     """Write the notes for each stretch of video from its own captions and frames."""
     frames = manifest["frames"]
 
@@ -344,7 +345,7 @@ def analyze_video_in_parts(transcript: Transcript, manifest: dict, output: Path,
 
     notes = write_in_parts(transcript, llm, output_language, minutes,
                            _synthesis_instructions(output_language, FRAME_SOURCES, PART_STYLE), send,
-                           max(frame["timestamp"] for frame in frames) + 0.001)
+                           max(frame["timestamp"] for frame in frames) + 0.001, check)
     return _finish_notes(notes, transcript, manifest, frames, {"part_minutes": minutes})
 
 

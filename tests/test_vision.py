@@ -294,7 +294,7 @@ class VisionTests(unittest.TestCase):
             for index in range(15):
                 (Path(folder) / f"{index}.jpg").write_bytes(b"jpeg")
             summary, metadata = analyze_video_in_parts(Transcript("abcdefghijk", "en", "test", segments), manifest,
-                                                       Path(folder), llm, minutes=8)
+                                                       Path(folder), llm, minutes=8, check=False)
         materials = [json.loads(material) for _, material, _ in llm.image_batches]
         self.assertEqual(len(materials), 3)
         sent = "".join(material["captions"] for material in materials).splitlines()
@@ -340,6 +340,7 @@ class VisionTests(unittest.TestCase):
                         ["--mode", "vision", "--extract-only", "--frame-interval", "nan"],
                         ["--single-call", "--provider", "gemini"],
                         ["--part-minutes", "8"],
+                        ["--no-check", "--mode", "vision"],
                         ["--part-minutes", "0", "--mode", "vision"],
                         ["--part-minutes", "8", "--single-call", "--mode", "vision", "--provider", "gemini"],
                         ["--single-call", "--mode", "vision", "--provider", "ollama", "--model", "x"],

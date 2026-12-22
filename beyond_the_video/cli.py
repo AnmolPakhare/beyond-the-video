@@ -28,6 +28,9 @@ def main(argv=None):
     parser.add_argument("--part-minutes", type=float,
                         help="Write the notes in parts of about this many minutes, one call each, for the most "
                              "complete notes (llm/vision mode; 8 is a good start)")
+    parser.add_argument("--no-check", action="store_true",
+                        help="Skip the extra text-only call that checks each part against its captions "
+                             "(with --part-minutes)")
     parser.add_argument("--ollama-context", type=int, default=12288,
                         help="Ollama context window in tokens (default: 12288; larger values use more memory)")
     parser.add_argument("--video-file", type=Path, help="Local video instead of a download (vision mode, one video ID/URL)")
@@ -45,6 +48,8 @@ def main(argv=None):
         parser.error("--video-file, --extract-only, and --no-captions require --mode vision")
     if args.single_call and (args.mode not in ("llm", "vision") or args.provider != "gemini" or args.extract_only):
         parser.error("--single-call requires --provider gemini with --mode llm or vision, without --extract-only")
+    if args.no_check and args.part_minutes is None:
+        parser.error("--no-check requires --part-minutes")
     if args.part_minutes is not None:
         if args.mode not in ("llm", "vision") or args.single_call or args.extract_only:
             parser.error("--part-minutes requires --mode llm or vision, without --single-call or --extract-only")
@@ -129,7 +134,8 @@ def main(argv=None):
                 llm = RecordedLLM(create_llm(), args.output / f"{identifier}.llm-calls.jsonl", args.provider)
                 if args.part_minutes:
                     summary, visual_metadata = analyze_video_in_parts(transcript, manifest, args.output, llm,
-                                                                      args.output_language, args.part_minutes)
+                                                                      args.output_language, args.part_minutes,
+                                                                      not args.no_check)
                 elif args.single_call:
                     summary, visual_metadata = analyze_video_single_call(transcript, manifest, args.output, llm,
                                                                          args.output_language)
@@ -139,7 +145,8 @@ def main(argv=None):
             elif args.mode == "llm":
                 llm = RecordedLLM(create_llm(), args.output / f"{identifier}.llm-calls.jsonl", args.provider)
                 if args.part_minutes:
-                    summary = llm_summary_in_parts(transcript, llm, args.output_language, args.part_minutes)
+                    summary = llm_summary_in_parts(transcript, llm, args.output_language, args.part_minutes,
+                                                   not args.no_check)
                 else:
                     summary = llm_summary(transcript, llm, args.output_language,
                                           sys.maxsize if args.single_call else args.chunk_size)

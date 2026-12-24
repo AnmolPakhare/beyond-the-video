@@ -11,9 +11,13 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from .core import (BEYOND_VIDEO, NOTE_STYLE, PART_STYLE, ClarityError, ImageInputUnavailable, PartStore, Transcript, caption_notes,
-                   chunk_transcript, coverage_target, link_timestamps, timestamp, write_in_parts)
+from .citations import link_timestamps
+from .errors import ClarityError, ImageInputUnavailable
+from .parts import PartStore, write_in_parts
+from .prompts import BEYOND_VIDEO, NOTE_STYLE, PART_STYLE, coverage_target
 from .scenes import choose_scenes, find_scenes
+from .summaries import caption_notes
+from .transcript import Transcript, chunk_transcript, timestamp
 
 
 VISUAL_GROUNDING = (
@@ -26,7 +30,9 @@ VISUAL_GROUNDING = (
 
 MAX_SINGLE_CALL_BYTES = 19 * 1024 * 1024  # Gemini accepts about 20 MB per request, including encoded images.
 SELECTION = "content-1"  # Change this when frame selection changes, so frames saved by older versions are replaced.
-SNAPSHOT = re.compile(r"\[\[\s*snapshot\s+\[?((?:\d+:)?\d{1,2}:\d{2})\]?\s*(?:\|\s*(.*?))?\s*\]\](?!\])", re.IGNORECASE)
+# Models sometimes leave out "snapshot", use another word or add brackets; a time and a caption still identify a marker.
+SNAPSHOT = re.compile(r"\[{2,}\s*(?:snapshot:?\s+|(?=[^|\]]*\]?[^|\]]*\|)(?:\w+:?\s+)?)"
+                      r"\[?((?:\d+:)?\d{1,2}:\d{2})\]?(?:\s*\([^)]*\))?\s*(?:\|\s*(.*?))?\s*\]{2,}(?!\])", re.IGNORECASE)
 
 
 # YouTube refuses individual formats at random (HTTP 403), so try others. Each attempt also requests fresh links.

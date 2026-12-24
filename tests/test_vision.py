@@ -8,7 +8,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from beyond_the_video.cli import main
-from beyond_the_video.core import ClarityError, ImageInputUnavailable, OpenAILLM, PartStore, Segment, Transcript, save_summary
+from beyond_the_video.errors import ClarityError, ImageInputUnavailable
+from beyond_the_video.exports import save_summary
+from beyond_the_video.llm.openai import OpenAILLM
+from beyond_the_video.parts import PartStore
+from beyond_the_video.transcript import Segment, Transcript
 from beyond_the_video.vision import (SELECTION, analyze_video, analyze_video_in_parts, analyze_video_single_call, download_video, extract_frames, load_existing_frames, place_snapshots,
                                   prepare_frames, reduce_visual_notes, sample_times)
 
@@ -90,7 +94,7 @@ class VisionTests(unittest.TestCase):
             with self.subTest(values=(duration, interval, limit)), self.assertRaises(ClarityError):
                 sample_times(duration, interval, limit)
 
-    @patch("beyond_the_video.core.urlopen")
+    @patch("beyond_the_video.llm.transport.urlopen")
     def test_vision_api_sends_frame_bytes_with_timestamp_and_high_detail(self, request):
         response = {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "Diagram"}]}]}
         request.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
@@ -176,6 +180,17 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(result.count("!["), 2)
         self.assertNotIn("[[", result)
 
+    def test_snapshot_markers_in_other_forms_become_images(self):
+        frames = [{"timestamp": 5, "file": "f/5.jpg"}]
+        for marker in ("[[0:05 | A chart.]]", "[[[0:05 | A chart.]]]", "[[Image: 0:05 | A chart.]]",
+                       "[[snapshot 0:05 (on screen 0:04-0:09) | A chart.]]", "[[[0:05] | A chart.]]"):
+            with self.subTest(marker=marker):
+                self.assertEqual(place_snapshots(f"Text\n{marker}", frames).strip(), "Text\n\n![A chart.](f/5.jpg)")
+        self.assertEqual(place_snapshots("[[9:59 | Unknown frame]]", frames), "")
+        for text in ("Said twice. [0:05] [0:05]", "`grid = [[1, 2], [3, 4]]`", "[[0:05]]"):
+            with self.subTest(text=text):
+                self.assertEqual(place_snapshots(text, frames), text)
+
     def test_visual_only_does_not_invent_spoken_input(self):
         manifest = {"frames": [{"timestamp": 0, "file": "frame.jpg"}], "sampling_notice": "Sampled.", "skipped_timestamps": []}
         llm = FakeVisionLLM()
@@ -257,7 +272,7 @@ class VisionTests(unittest.TestCase):
             captions = root / "captions.json"
             captions.write_text(json.dumps([{"text": s.text, "start": s.start} for s in segments]))
             with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
-                    patch("beyond_the_video.core.urlopen") as urlopen, \
+                    patch("beyond_the_video.llm.transport.urlopen") as urlopen, \
                     patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
                 urlopen.return_value.__enter__.return_value = io.StringIO(json.dumps(response))
                 code = main(["abcdefghijk", "--mode", "vision", "--provider", "gemini", "--model", "gemini-test",

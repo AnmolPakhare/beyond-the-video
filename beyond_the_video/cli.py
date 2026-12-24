@@ -5,15 +5,20 @@ import math
 import sys
 from pathlib import Path
 
-from .core import (ClarityError, GeminiLLM, format_usage, NvidiaLLM, OllamaLLM, OpenAILLM, PartStore, RecordedLLM, Transcript, basic_summary, fetch_transcript,
-                   llm_summary, llm_summary_in_parts, load_transcript, save_summary, save_transcript, video_id)
+from .errors import ClarityError
+from .excerpts import basic_summary
+from .exports import save_summary
+from .llm import PROVIDERS, LLMSettings, RecordedLLM, format_usage
+from .parts import PartStore
+from .summaries import llm_summary, llm_summary_in_parts
+from .transcript import Transcript, fetch_transcript, load_transcript, save_transcript, video_id
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Turn YouTube captions and video frames into understandable learning notes.")
     parser.add_argument("videos", nargs="+", help="YouTube video URLs or IDs")
     parser.add_argument("--mode", choices=("basic", "llm", "vision"), default="basic")
-    parser.add_argument("--provider", choices=("openai", "gemini", "nvidia", "ollama"),
+    parser.add_argument("--provider", choices=tuple(PROVIDERS),
                         default=os.environ.get("LLM_PROVIDER", "openai"),
                         help="LLM provider for llm/vision mode")
     parser.add_argument("--model", help="Model ID; defaults to the provider-specific model environment variable")
@@ -67,32 +72,19 @@ def main(argv=None):
         parser.error("--max-calls must be positive")
     if args.ollama_context < 1:
         parser.error("--ollama-context must be positive")
-    model_name = {"openai": "OPENAI_MODEL", "gemini": "GEMINI_MODEL",
-                  "nvidia": "NVIDIA_MODEL", "ollama": "OLLAMA_MODEL"}[args.provider]
+    provider = PROVIDERS[args.provider]
     if args.model is None:
-        args.model = os.environ.get(model_name)
-        if not args.model and args.provider == "nvidia":
-            args.model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-    api_key = os.environ.get({"openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
-                             "nvidia": "NVIDIA_API_KEY"}.get(args.provider, ""))
+        args.model = os.environ.get(provider.model_variable) or provider.default_model
+    api_key = os.environ.get(provider.key_variable) if provider.key_variable else None
     if args.mode in ("llm", "vision") and not args.extract_only:
         if not args.model:
-            parser.error(f"LLM/vision mode requires --model (or {model_name})")
-        if args.provider != "ollama" and not api_key:
-            key_name = {"openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY",
-                        "nvidia": "NVIDIA_API_KEY"}[args.provider]
-            parser.error(f"LLM/vision mode requires {key_name}")
+            parser.error(f"LLM/vision mode requires --model (or {provider.model_variable})")
+        if provider.key_variable and not api_key:
+            parser.error(f"LLM/vision mode requires {provider.key_variable}")
 
-    def create_llm():
-        if args.provider == "ollama":
-            return OllamaLLM(args.model, args.max_calls,
-                             os.environ.get("OLLAMA_HOST") or "http://localhost:11434",
-                             args.ollama_context)
-        if args.provider == "nvidia":
-            return NvidiaLLM(api_key, args.model, args.max_calls,
-                             os.environ.get("NVIDIA_BASE_URL") or "https://integrate.api.nvidia.com/v1")
-        llm_class = OpenAILLM if args.provider == "openai" else GeminiLLM
-        return llm_class(api_key, args.model, args.max_calls)
+    def create_llm(identifier):
+        client = provider.create(LLMSettings(args.model, args.max_calls, api_key, args.ollama_context))
+        return RecordedLLM(client, args.output / f"{identifier}.llm-calls.jsonl", args.provider)
 
     failures = 0
     for value in args.videos:
@@ -134,7 +126,7 @@ def main(argv=None):
                 if args.extract_only:
                     print(f"{manifest_path} (extraction only; no visual interpretation or summary generated)")
                     continue
-                llm = RecordedLLM(create_llm(), args.output / f"{identifier}.llm-calls.jsonl", args.provider)
+                llm = create_llm(identifier)
                 if args.part_minutes:
                     summary, visual_metadata = analyze_video_in_parts(transcript, manifest, args.output, llm,
                                                                       args.output_language, args.part_minutes,
@@ -146,7 +138,7 @@ def main(argv=None):
                     summary, visual_metadata = analyze_video(transcript, manifest, args.output, llm,
                                                             args.output_language, args.chunk_size)
             elif args.mode == "llm":
-                llm = RecordedLLM(create_llm(), args.output / f"{identifier}.llm-calls.jsonl", args.provider)
+                llm = create_llm(identifier)
                 if args.part_minutes:
                     summary = llm_summary_in_parts(transcript, llm, args.output_language, args.part_minutes,
                                                    not args.no_check, store)

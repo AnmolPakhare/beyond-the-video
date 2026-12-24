@@ -9,8 +9,8 @@ Use it to review educational videos, revisit technical tutorials, or collect not
 | Mode | What you get | What you need |
 | --- | --- | --- |
 | Basic (default) | Selected transcript excerpts from across the video, with timestamp links | Internet access for YouTube captions; no LLM API key |
-| LLM | Comprehensive plain-language learning notes, with Mermaid diagrams when they clarify concepts | An OpenAI or Gemini API key, or a running Ollama server, and a compatible model ID |
-| Vision | Captions plus visual analysis of sampled frames: diagrams, visible code, slides, and demo states | Video dependencies, an OpenAI or Gemini API key or running Ollama server, and a model that supports image input |
+| LLM | Comprehensive plain-language learning notes, with Mermaid diagrams when they clarify concepts | An OpenAI, Gemini, Claude or NVIDIA API key, or a running Ollama server, and a compatible model ID |
+| Vision | Captions plus visual analysis of sampled frames: diagrams, visible code, slides, and demo states | Video dependencies, an OpenAI, Gemini, Claude or NVIDIA API key or running Ollama server, and a model that supports image input |
 
 All modes can reuse a saved JSON transcript. Basic mode works fully offline with saved input. LLM and vision modes contact the selected provider.
 Vision mode can use a YouTube download or a local video file. Its `--extract-only` option saves frames without an API key; this option does not interpret the frames or generate a summary.
@@ -18,7 +18,7 @@ Vision mode can use a YouTube download or a local video file. Its `--extract-onl
 ## What it does
 
 - Retrieves manual or automatic YouTube captions with timestamps and language preferences.
-- **LLM mode:** explains the main ideas in everyday language, defines concepts, and adds clearly labeled teaching examples using OpenAI or Gemini.
+- **LLM mode:** explains the main ideas in everyday language, defines concepts, and adds clearly labeled teaching examples using the provider you choose.
 - **Basic mode:** selects representative transcript excerpts from across the video without an API key. This is an extractive preview, not a plain-language rewrite.
 - Processes long transcripts in sections and combines notes without silently dropping the end of the video.
 - Saves captions before summarization and supports saved JSON input for repeatable, offline tests.
@@ -43,7 +43,7 @@ The application runs locally in your terminal and writes its results to files.
 | **Python 3.10+** | Application language and runtime |
 | **youtube-transcript-api** (`>=1.2,<2`) | Retrieves manual or automatically generated YouTube captions and their timestamps |
 | **Requests** | Supplies the HTTP session with timeouts for caption retrieval; installed through `youtube-transcript-api` |
-| **OpenAI Responses API, Gemini API, or Ollama** (optional) | Generates simple explanations and teaching examples in LLM mode; the user selects the provider and model |
+| **OpenAI Responses API, Gemini API, Claude API, NVIDIA API, or Ollama** (optional) | Generates simple explanations and teaching examples in LLM mode; the user selects the provider and model |
 | **yt-dlp** (vision extra) | Downloads a video stream up to 1080p for frame analysis |
 | **OpenCV headless / NumPy** (vision extra) | Decodes local video, samples frames, and saves JPEG images without opening a desktop window |
 | **Python standard library** | `argparse` handles CLI arguments; `urllib.request` sends provider requests; `dataclasses`, `json`, and `pathlib` manage transcript data and files; `re` and `collections.Counter` support basic excerpt selection |
@@ -67,12 +67,27 @@ Provider requests use Python's built-in HTTP client. The project does not requir
 ```text
 beyond_the_video/
   cli.py                  Command-line options and batch processing
-  core.py                 Caption retrieval, summarization, and exports
+  transcript.py           Fetching, loading, cleaning and splitting captions
+  excerpts.py             Basic mode: excerpts without an LLM
+  summaries.py            LLM mode: notes from captions alone
+  parts.py                Writing notes in parts, and saving finished parts for a rerun
+  checks.py               Comparing notes with the captions and correcting them
+  prompts.py              Shared instructions for the models
+  citations.py            Timestamp links
+  exports.py              Saving Markdown, HTML and JSON
   html_export.py          HTML page rendering and frame placement
+  errors.py               Errors shown to the user
+  llm/                    One file per provider, plus:
+    base.py               The LLMClient interface that every provider follows
+    factory.py            The list of providers; add new ones here
+    transport.py          Sending requests and retrying
+    recording.py          Log of raw provider responses
+    usage.py              Token counts
   scenes.py               Choosing frames by on-screen content
   vision.py               Video download, frame extraction, and visual analysis
   __main__.py             Entry point for python -m beyond_the_video
-tests/test_core.py        Automated tests
+tests/test_<module>.py    Tests for the module of the same name
+tests/test_llm_<name>.py  Tests for one provider, or for a shared part of llm/
 tests/test_vision.py      Visual-analysis and real video-decoding tests
 examples/demo.transcript.json
                           Synthetic transcript for an offline demo
@@ -116,7 +131,7 @@ Install the video dependencies in your virtual environment:
 python -m pip install -e ".[vision]"
 ```
 
-Set an API key and model for your provider. OpenAI remains the default; Gemini and Ollama can be selected with `--provider gemini` and `--provider ollama`. For vision mode, the selected model must accept image inputs.
+Set an API key and model for your provider. OpenAI remains the default; choose another with `--provider gemini`, `claude`, `nvidia` or `ollama`. For vision mode, the selected model must accept image inputs.
 
 ```sh
 beyond-the-video "https://www.youtube.com/watch?v=NuWRAiYnjxw" --mode vision --output results/vision
@@ -205,6 +220,15 @@ beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider nvidia
 
 NVIDIA mode defaults to `nvidia/nemotron-3.5-super-vl-120b-a12b`. Override it with `--model` or `NVIDIA_MODEL`; set `NVIDIA_BASE_URL` to use a compatible NVIDIA OpenAI chat-completions endpoint.
 
+Claude:
+
+```powershell
+$env:ANTHROPIC_API_KEY = 'YOUR_ANTHROPIC_API_KEY'
+beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider claude --mode vision --part-minutes 8 --output results\claude-parts
+```
+
+Claude mode defaults to `claude-haiku-5-5`, Anthropic's lowest-cost current model. Override it with `--model` or `CLAUDE_MODEL`. Haiku 5.5 costs five times more per token for prompts over 100,000 tokens, and a 1080p frame is about 2,700 tokens, so keep `--part-minutes` at about 8 for videos with many frames. Notes use medium effort, and the checks use low effort.
+
 Gemini:
 
 ```powershell
@@ -227,7 +251,7 @@ beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini
 
 This uses fewer requests and skips the intermediate notes, so no `.visual-notes.json` is written. Each frame is still sent once, so image tokens stay about the same. With many frames in one request, the model may overlook small details, and a failed request leaves no partial notes. Requests over about 19 MB are refused before sending; lower `--max-frames` if that happens. The option also works with `--mode llm`, but only with the Gemini provider.
 
-Even in one large request, models tend to condense long videos. For the most complete notes, use `--part-minutes 8` instead. It splits the video into parts of about 8 minutes and writes each part from its own full captions and frames, then makes one small call for the title, overview and recap. After each part, a text-only call compares the notes with that part's captions, adds missing points and corrects misstatements; use `--no-check` to skip it. With Gemini, these checks request a low thinking level to keep their cost down:
+Even in one large request, models tend to condense long videos. For the most complete notes, use `--part-minutes 8` instead. It splits the video into parts of about 8 minutes and writes each part from its own full captions and frames, then makes one small call for the title, overview and recap. After each part, a text-only call compares the notes with that part's captions, adds missing points and corrects misstatements; use `--no-check` to skip it. With Gemini and Claude, these checks request a low thinking level to keep their cost down:
 
 ```powershell
 beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --provider gemini --model gemini-2.5-flash --mode vision --part-minutes 8 --output results\gemini-parts
@@ -256,7 +280,7 @@ export OPENAI_MODEL='YOUR_MODEL_ID'
 beyond-the-video 'https://www.youtube.com/watch?v=NuWRAiYnjxw' --mode llm
 ```
 
-The notes follow the video from beginning to end. Each section opens with its main idea, followed by numbered points that each end with a linked timestamp. The prompt asks for every claim, example, number and caveat, at roughly one point per 15 seconds of speech when the full captions fit in one request. Otherwise long captions are condensed first, which loses some detail. For the most complete notes, use `--part-minutes 8`. The model may also add prerequisites, intuition, worked examples or corrections from its own knowledge, always in a separate **Beyond the video** box. Prompts require it to keep these apart from what the video said or showed. This is a prompting safeguard, not a factuality guarantee; verify important claims against the timestamped source.
+The notes follow the video from beginning to end. Each section opens with its main idea, followed by numbered points that each end with a linked timestamp. Facts are stated directly; the speaker is named only for opinions, estimates, advice and personal experience. The prompt asks for every claim, example, number and caveat, at roughly one point per 15 seconds of speech when the full captions fit in one request. Otherwise long captions are condensed first, which loses some detail. For the most complete notes, use `--part-minutes 8`. The model may also add prerequisites, intuition, worked examples or corrections from its own knowledge, always in a separate **Beyond the video** box. Prompts require it to keep these apart from what the video said or showed. This is a prompting safeguard, not a factuality guarantee; verify important claims against the timestamped source.
 
 In LLM and vision modes, every raw provider response is appended to `VIDEO_ID.llm-calls.jsonl` in the output directory, one JSON object per call. Each line also records the time, provider, model, step, frame timestamps, duration, token counts and any error, so failed runs can be inspected too. Reruns add to the file; delete it when you no longer need the history. API keys, prompts and images are not recorded.
 
